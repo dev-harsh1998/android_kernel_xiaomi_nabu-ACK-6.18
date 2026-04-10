@@ -530,12 +530,25 @@ static void i2c_gpi_cb_result(void *cb, const struct dmaengine_result *result)
 
 	if (result->result != DMA_TRANS_NOERROR) {
 		dev_err(gi2c->se.dev, "DMA txn failed:%d\n", result->result);
-		gi2c->err = -EIO;
+		WRITE_ONCE(gi2c->err, -EIO);
 	} else if (result->residue) {
 		dev_dbg(gi2c->se.dev, "DMA xfer has pending: %d\n", result->residue);
+		if (gi2c->cur->flags & I2C_M_RD)
+			WRITE_ONCE(gi2c->err, -EIO);
 	}
 
 	complete(&gi2c->done);
+}
+
+static void i2c_gpi_cmd_result(void *cb, const struct dmaengine_result *result)
+{
+	struct geni_i2c_dev *gi2c = cb;
+
+	/* GO has no TX data, so its residue does not describe the read. */
+	if (result->result != DMA_TRANS_NOERROR)
+		i2c_gpi_cb_result(cb, result);
+	else
+		complete(&gi2c->done);
 }
 
 static void geni_i2c_gpi_unmap(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
@@ -559,8 +572,8 @@ static int geni_i2c_gpi(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
 {
 	struct gpi_i2c_config *peripheral;
 	unsigned int flags;
-	void *dma_buf;
-	dma_addr_t addr;
+	void *dma_buf = NULL;
+	dma_addr_t addr = 0;
 	enum dma_data_direction map_dirn;
 	enum dma_transfer_direction dma_dirn;
 	struct dma_async_tx_descriptor *desc;
@@ -568,19 +581,25 @@ static int geni_i2c_gpi(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
 
 	peripheral = config->peripheral_config;
 
-	dma_buf = i2c_get_dma_safe_msg_buf(msg, 1);
-	if (!dma_buf)
-		return -ENOMEM;
-
 	if (op == I2C_WRITE)
 		map_dirn = DMA_TO_DEVICE;
 	else
 		map_dirn = DMA_FROM_DEVICE;
 
-	addr = dma_map_single(gi2c->se.dev->parent, dma_buf, msg->len, map_dirn);
-	if (dma_mapping_error(gi2c->se.dev->parent, addr)) {
-		i2c_put_dma_safe_msg_buf(dma_buf, msg, false);
-		return -ENOMEM;
+	/*
+	 * For reads the TX channel carries only CONFIG and the linked
+	 * READ GO command. Only the RX descriptor references the buffer.
+	 */
+	if (op != I2C_WRITE || !peripheral->multi_msg) {
+		dma_buf = i2c_get_dma_safe_msg_buf(msg, 1);
+		if (!dma_buf)
+			return -ENOMEM;
+
+		addr = dma_map_single(gi2c->se.dev->parent, dma_buf, msg->len, map_dirn);
+		if (dma_mapping_error(gi2c->se.dev->parent, addr)) {
+			i2c_put_dma_safe_msg_buf(dma_buf, msg, false);
+			return -ENOMEM;
+		}
 	}
 
 	/* set the length as message for rx txn */
@@ -594,7 +613,6 @@ static int geni_i2c_gpi(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
 	}
 
 	peripheral->set_config = 0;
-	peripheral->multi_msg = true;
 	flags = DMA_PREP_INTERRUPT | DMA_CTRL_ACK;
 
 	if (op == I2C_WRITE)
@@ -609,18 +627,23 @@ static int geni_i2c_gpi(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
 		goto err_config;
 	}
 
-	desc->callback_result = i2c_gpi_cb_result;
+	desc->callback_result = dma_buf ? i2c_gpi_cb_result : i2c_gpi_cmd_result;
 	desc->callback_param = gi2c;
 
-	dmaengine_submit(desc);
+	ret = dma_submit_error(dmaengine_submit(desc));
+	if (ret)
+		goto err_config;
+
 	*buf = dma_buf;
 	*dma_addr_p = addr;
 
 	return 0;
 
 err_config:
-	dma_unmap_single(gi2c->se.dev->parent, addr, msg->len, map_dirn);
-	i2c_put_dma_safe_msg_buf(dma_buf, msg, false);
+	if (dma_buf) {
+		dma_unmap_single(gi2c->se.dev->parent, addr, msg->len, map_dirn);
+		i2c_put_dma_safe_msg_buf(dma_buf, msg, false);
+	}
 	return ret;
 }
 
@@ -631,7 +654,7 @@ static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], i
 	int i, ret = 0;
 	unsigned long time_left;
 	dma_addr_t tx_addr, rx_addr;
-	void *tx_buf = NULL, *rx_buf = NULL;
+	void *tx_buf, *rx_buf;
 	const struct geni_i2c_clk_fld *itr = gi2c->clk_fld;
 
 	config.peripheral_config = &peripheral;
@@ -643,9 +666,17 @@ static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], i
 	peripheral.low_count = itr->t_low_cnt;
 	peripheral.clk_div = itr->clk_div;
 	peripheral.set_config = 1;
-	peripheral.multi_msg = false;
 
 	for (i = 0; i < num; i++) {
+		int pending = 1;
+
+		/* An error must only unmap buffers owned by this message. */
+		tx_buf = NULL;
+		rx_buf = NULL;
+		tx_addr = 0;
+		rx_addr = 0;
+		peripheral.multi_msg = !!(msgs[i].flags & I2C_M_RD);
+		reinit_completion(&gi2c->done);
 		gi2c->cur = &msgs[i];
 		gi2c->err = 0;
 		dev_dbg(gi2c->se.dev, "msg[%d].len:%d\n", i, gi2c->cur->len);
@@ -656,30 +687,31 @@ static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], i
 
 		peripheral.addr = msgs[i].addr;
 
-		ret =  geni_i2c_gpi(gi2c, &msgs[i], &config,
-				    &tx_addr, &tx_buf, I2C_WRITE, gi2c->tx_c);
+		ret = geni_i2c_gpi(gi2c, &msgs[i], &config,
+				   &tx_addr, &tx_buf, I2C_WRITE, gi2c->tx_c);
 		if (ret)
 			goto err;
 
 		if (msgs[i].flags & I2C_M_RD) {
-			ret =  geni_i2c_gpi(gi2c, &msgs[i], &config,
-					    &rx_addr, &rx_buf, I2C_READ, gi2c->rx_c);
+			ret = geni_i2c_gpi(gi2c, &msgs[i], &config,
+					   &rx_addr, &rx_buf, I2C_READ, gi2c->rx_c);
 			if (ret)
 				goto err;
 
+			pending++;
 			dma_async_issue_pending(gi2c->rx_c);
 		}
 
 		dma_async_issue_pending(gi2c->tx_c);
 
-		time_left = wait_for_completion_timeout(&gi2c->done, XFER_TIMEOUT);
-		if (!time_left)
-			gi2c->err = -ETIMEDOUT;
-
-		if (gi2c->err) {
-			ret = gi2c->err;
-			goto err;
-		}
+		/* A read needs both TX EOB and RX EOT, in either order. */
+		time_left = XFER_TIMEOUT;
+		do {
+			time_left = wait_for_completion_timeout(&gi2c->done, time_left);
+			ret = time_left ? READ_ONCE(gi2c->err) : -ETIMEDOUT;
+			if (ret)
+				goto err;
+		} while (--pending);
 
 		geni_i2c_gpi_unmap(gi2c, &msgs[i], tx_buf, tx_addr, rx_buf, rx_addr);
 	}
@@ -690,6 +722,7 @@ err:
 	dev_err(gi2c->se.dev, "GPI transfer failed: %d\n", ret);
 	dmaengine_terminate_sync(gi2c->rx_c);
 	dmaengine_terminate_sync(gi2c->tx_c);
+	gi2c->err = ret;
 	geni_i2c_gpi_unmap(gi2c, &msgs[i], tx_buf, tx_addr, rx_buf, rx_addr);
 	return ret;
 }
