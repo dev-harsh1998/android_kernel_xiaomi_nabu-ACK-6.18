@@ -296,22 +296,6 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 
 	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
 
-	/*
-	 * dfps: the extra blanking goes into VFP instead of changing the
-	 * pixel clock, so the INTF vsync period (and with it the frame rate the
-	 * whole pipeline runs at) follows whatever the DSI side was asked for.
-	 */
-	if (phys_enc->dfps_base_fps &&
-	    phys_enc->dfps_cur_fps != phys_enc->dfps_base_fps) {
-		u32 dfps_vtotal;
-
-		dfps_vtotal = DIV_ROUND_CLOSEST_ULL(
-			(u64)phys_enc->dfps_base_vtotal *
-			phys_enc->dfps_base_fps, phys_enc->dfps_cur_fps);
-		timing_params.v_front_porch +=
-			dfps_vtotal - phys_enc->dfps_base_vtotal;
-	}
-
 	fmt = mdp_get_format(&phys_enc->dpu_kms->base, fmt_fourcc, 0);
 	DPU_DEBUG_VIDENC(phys_enc, "fmt_fourcc 0x%X\n", fmt_fourcc);
 
@@ -460,7 +444,7 @@ end:
 /*
  * dpu_encoder_phys_vid_dfps_update() - change the interface refresh rate
  * @phys_enc: physical encoder
- * @fps:      requested refresh rate
+ * @mode:     checked timing shared by both DSI links and the DPU
  *
  * Only the INTF timing has to move: the pixel clock stays put, the extra
  * blanking goes into VFP, and the register writes land in the CTL
@@ -468,7 +452,7 @@ end:
  * the frame that is currently being scanned out.
  */
 static void dpu_encoder_phys_vid_dfps_update(
-		struct dpu_encoder_phys *phys_enc, u32 fps)
+		struct dpu_encoder_phys *phys_enc, const struct drm_display_mode *mode)
 {
 	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
 	unsigned long lock_flags;
@@ -476,19 +460,8 @@ static void dpu_encoder_phys_vid_dfps_update(
 	if (!phys_enc->hw_intf || phys_enc->intf_mode != INTF_MODE_VIDEO)
 		return;
 
-	if (!phys_enc->dfps_base_fps) {
-		phys_enc->dfps_base_fps =
-			drm_mode_vrefresh(&phys_enc->cached_mode);
-		phys_enc->dfps_base_vtotal = phys_enc->cached_mode.vtotal;
-		phys_enc->dfps_cur_fps = phys_enc->dfps_base_fps;
-	}
-
-	if (!fps || fps == phys_enc->dfps_cur_fps)
-		return;
-
-	phys_enc->dfps_cur_fps = fps;
-
-	/* reprograms the INTF timing registers with the new VFP */
+	/* The mode already contains the target VFP, including on resume. */
+	drm_mode_copy(&phys_enc->cached_mode, mode);
 	dpu_encoder_phys_vid_setup_timing_engine(phys_enc);
 
 	/*
@@ -505,7 +478,7 @@ static void dpu_encoder_phys_vid_dfps_update(
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 
 	DPU_DEBUG_VIDENC(phys_enc, "dfps intf%u -> %u Hz\n",
-			 phys_enc->hw_intf->idx - INTF_0, fps);
+			 phys_enc->hw_intf->idx - INTF_0, drm_mode_vrefresh(mode));
 }
 
 static void dpu_encoder_phys_vid_enable(struct dpu_encoder_phys *phys_enc)

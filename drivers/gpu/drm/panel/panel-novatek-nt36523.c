@@ -72,20 +72,7 @@ static inline struct panel_info *to_panel_info(struct drm_panel *panel)
  */
 static struct panel_info *nabu_sync_panel;
 
-/*
- * Forward a refresh-rate change to the TDDI touch half.
- *
- * Called from dfps_store() *after* the atomic commit has switched the timing:
- * the panel is already scanning at the new rate, so the page-0x2A write is
- * consistent with it.  Sending the sequence before the commit leaves the touch
- * IC on the new rate while the panel still runs the old one for a commit
- * interval, and its firmware watchdog trips (`Recover for fw reset, FD`).
- *
- * The 1 ms pause before the page restore is mandatory: three back-to-back
- * writes leave the display IC on page 0x2A while the scan side keeps
- * programming, which shows as a blank panel.
- */
-
+/* Send the new TDDI rate after kickoff and before the DSI timing latch. */
 static int nabu_sync_pen_fps(u32 fps)
 {
 	struct panel_info *pinfo = nabu_sync_panel;
@@ -126,16 +113,12 @@ static int nabu_sync_pen_fps(u32 fps)
 	msgs[2] = msgs[0];
 	msgs[2].tx_buf = restore;
 
-	/*
-	 * Exactly the vendor shape: three DCS short writes in one DMA packet,
-	 * no delay between them, released by the controller's line scheduler
-	 * inside the vertical blanking interval.
-	 */
+	/* Keep the page change, rate and restore in the same blanking interval. */
 	ret = msm_dsi_host_send_cmd_batch(dsi->host,
 					  pinfo->dsi[1] ? pinfo->dsi[1]->host : NULL,
 					  msgs, 3);
 
-	pr_info("nabu: sync-pen %u Hz (hw-sched) -> %d\n", fps, ret);
+	dev_dbg(&dsi->dev, "sync-pen %u Hz -> %d\n", fps, ret);
 
 	return ret;
 }
@@ -1279,9 +1262,7 @@ static const struct drm_display_mode nabu_csot_modes[] = {
 	{
 		/*
 		 * 60 Hz sibling of the mode above: same pixel clock, same
-		 * porches, vtotal doubled. Exposed so the compositor can offer
-		 * a real refresh-rate choice; the dfps path is what actually
-		 * programs it seamlessly (see msm_dsi_manager_dfps_set()).
+		 * active window and sync widths. Only the front porch grows.
 		 */
 		.clock = (1600 + 88 + 40 + 40) * (2560 + 26 + 4 + 168) * 120 / 1000,
 		.hdisplay = 1600,
@@ -1451,7 +1432,7 @@ static void nt36523_remove(struct mipi_dsi_device *dsi)
 	struct panel_info *pinfo = mipi_dsi_get_drvdata(dsi);
 
 	if (nabu_sync_panel == pinfo) {
-		msm_dfps_sync_pen_hook = NULL;
+		msm_dsi_set_dfps_panel(NULL, 0, NULL);
 		nabu_sync_panel = NULL;
 	}
 
@@ -1637,7 +1618,8 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 	 */
 	if (pinfo->desc == &nabu_csot_desc) {
 		nabu_sync_panel = pinfo;
-		msm_dfps_sync_pen_hook = nabu_sync_pen_fps;
+		msm_dsi_set_dfps_panel(pinfo->desc->modes, pinfo->desc->num_modes,
+				       nabu_sync_pen_fps);
 	}
 
 	drm_panel_add(&pinfo->panel);
@@ -1650,7 +1632,7 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 		ret = devm_mipi_dsi_attach(dev, pinfo->dsi[i]);
 		if (ret < 0) {
 			if (nabu_sync_panel == pinfo) {
-				msm_dfps_sync_pen_hook = NULL;
+				msm_dsi_set_dfps_panel(NULL, 0, NULL);
 				nabu_sync_panel = NULL;
 			}
 			drm_panel_remove(&pinfo->panel);

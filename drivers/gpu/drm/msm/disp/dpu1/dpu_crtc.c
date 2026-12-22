@@ -58,8 +58,9 @@ static struct drm_encoder *get_encoder_from_crtc(struct drm_crtc *crtc)
 	struct drm_device *dev = crtc->dev;
 	struct drm_encoder *encoder;
 
+	/* Legacy routing can be temporarily NULL during an atomic update. */
 	drm_for_each_encoder(encoder, dev)
-		if (encoder->crtc == crtc)
+		if (dpu_encoder_assigned_to(encoder, crtc))
 			return encoder;
 
 	return NULL;
@@ -1134,6 +1135,7 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
+	cstate->dfps_candidate = false;
 
 	return &cstate->base;
 }
@@ -1470,6 +1472,11 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 	    (!clone_mode_requested && clone_mode_enabled))
 		new_crtc_state->mode_changed = true;
 
+	/* Remember forced modesets before the DRM helpers compare timings. */
+	to_dpu_crtc_state(new_crtc_state)->dfps_candidate =
+		!drm_atomic_crtc_needs_modeset(new_crtc_state) &&
+		old_crtc_state->mode.vtotal != new_crtc_state->mode.vtotal;
+
 	return 0;
 }
 
@@ -1487,6 +1494,14 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	int rc = 0;
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
+
+	/* Check the final routing and adjusted timings before reusing mixers. */
+	if (IS_ENABLED(CONFIG_DRM_MSM_DSI) &&
+	    cstate->dfps_candidate && crtc_state->mode_changed &&
+	    !state->async_update && !state->legacy_cursor_update &&
+	    msm_dsi_manager_dfps_can_switch(drm_atomic_get_old_crtc_state(state, crtc),
+					    crtc_state))
+		crtc_state->mode_changed = false;
 
 	/* don't reallocate resources if only ACTIVE has beeen changed */
 	if (crtc_state->mode_changed || crtc_state->connectors_changed) {

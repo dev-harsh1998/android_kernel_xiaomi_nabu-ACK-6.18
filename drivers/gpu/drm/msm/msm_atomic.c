@@ -219,9 +219,13 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 	struct drm_crtc *async_crtc = NULL;
+	struct drm_crtc_state *old, *new;
+	struct drm_crtc *crtc;
 	unsigned crtc_mask = get_crtc_mask(state);
 	bool async = can_do_async(state, &async_crtc);
 	u32 applied_dfps_fps = 0;
+	int pen_status = 0;
+	int i, ret;
 
 	trace_msm_atomic_commit_tail_start(async, crtc_mask);
 
@@ -251,30 +255,23 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 	drm_atomic_helper_commit_modeset_disables(dev, state);
 	drm_atomic_helper_commit_planes(dev, state, 0);
 
-	/*
-	 * A refresh-rate change requested from outside the commit path (the
-	 * dfps sysfs knob) is applied here: the planes are programmed and we
-	 * are about to flush, so the DSI timing and the DPU interface timing
-	 * land on the same frame boundary instead of one frame apart.
-	 */
-	if (kms->pending_dfps_fps) {
-		u32 fps = kms->pending_dfps_fps;
+	/* Only this commit can consume its own validated porch change. */
+	for_each_oldnew_crtc_in_state(state, crtc, old, new, i) {
+		if (!IS_ENABLED(CONFIG_DRM_MSM_DSI) || old->mode.vtotal == new->mode.vtotal ||
+		    drm_atomic_crtc_needs_modeset(new) ||
+		    !msm_dsi_manager_dfps_can_switch(old, new))
+			continue;
 
-		kms->pending_dfps_fps = 0;
-		applied_dfps_fps = msm_dsi_manager_dfps_commit_apply(dev, fps);
+		async = false;
+		ret = msm_dsi_manager_dfps_commit_apply(&new->adjusted_mode);
+		if (ret) {
+			drm_err(dev, "failed to switch DSI timing: %d\n", ret);
+			continue;
+		}
+		applied_dfps_fps = drm_mode_vrefresh(&new->adjusted_mode);
 	}
 
 	drm_atomic_helper_commit_modeset_enables(dev, state);
-
-	/*
-	 * The TDDI touch half is moved after the interface has actually
-	 * switched: this is the mainline equivalent of the vendor's
-	 * post-kickoff dsi_panel_sync_pen_fps().  Sending it earlier (from
-	 * dfps_store) queues the page-0x2A write against the new timing while
-	 * the controller is still scanning the old one, so the per-line DMA
-	 * schedule never matches and the write lands mid-scan -> white screen.
-	 */
-
 
 	if (async) {
 		struct msm_pending_timer *timer =
@@ -338,8 +335,8 @@ fallback:
 	 * running, otherwise it handles the first fast frame with the old
 	 * internal state and repeats it.
 	 */
-	if (applied_dfps_fps && msm_dfps_sync_pen_hook)
-		msm_dsi_manager_dfps_pen(dev, applied_dfps_fps);
+	if (IS_ENABLED(CONFIG_DRM_MSM_DSI) && applied_dfps_fps)
+		pen_status = msm_dsi_manager_dfps_pen(dev, applied_dfps_fps);
 	/*
 	 * Wait for flush to complete:
 	 */
@@ -360,9 +357,9 @@ fallback:
 	 * flush_commit() above; latching earlier re-introduced the one-frame
 	 * mismatch on 60 -> 120.
 	 */
-	if (applied_dfps_fps) {
+	if (IS_ENABLED(CONFIG_DRM_MSM_DSI) && applied_dfps_fps) {
 		msleep(2);
-		msm_dsi_manager_dfps_latch(dev, applied_dfps_fps);
+		msm_dsi_manager_dfps_latch(dev, applied_dfps_fps, pen_status);
 	}
 	kms->funcs->disable_commit(kms);
 
