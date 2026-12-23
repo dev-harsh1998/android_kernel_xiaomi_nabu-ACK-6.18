@@ -8,8 +8,9 @@
  * hardware found in pmi8998 and related PMICs.
  */
 
+#include <linux/atomic.h>
 #include <linux/bits.h>
-#include <linux/devm-helpers.h>
+#include <linux/device.h>
 #include <linux/extcon.h>
 #include <linux/extcon-provider.h>
 #include <linux/iio/consumer.h>
@@ -17,6 +18,7 @@
 #include <linux/kernel.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
@@ -601,9 +603,18 @@ struct smb2_chip {
 	unsigned int icl_status_reg;
 	unsigned int power_path_reg;
 	unsigned int bat_ov_bit;
+	/* Serialize ICL programming with plug changes and the JEITA watchdog. */
+	struct mutex icl_lock;
+	/* APSD and QC both drive D+/D-. Take before icl_lock, never in IRQ. */
+	struct mutex detection_lock;
+	atomic_t apsd_generation;
+	int cp_generation;
+	int usb_type;
+	unsigned int icl_ua;
+	/* Retry counters belong to status_change_work. */
+	int apsd_seen;
 	int apsd_retries;
 	int online_retries;
-	unsigned int icl_ua;
 	bool charge_full;
 	unsigned int fake_chg_retries;
 	int jeita_health;
@@ -641,6 +652,7 @@ static enum power_supply_property smb2_properties[] = {
 static void smb2_cp_stop(struct smb2_chip *chip, const char *why);
 static int smb2_cp_start(struct smb2_chip *chip);
 static void smb2_cp_work(struct work_struct *work);
+static void smb2_reset_usb_source(struct smb2_chip *chip);
 
 static int smb2_get_prop_usb_online(struct smb2_chip *chip, int *val)
 {
@@ -748,6 +760,8 @@ static void smb2_typec_set_mode(struct smb2_chip *chip, enum usb_role role)
 
 static void smb2_typec_apply_role(struct smb2_chip *chip, enum usb_role role)
 {
+	enum usb_role prev = chip->typec_role;
+
 	/*
 	 * Always apply, even when the cached role already matches: dwc3 can drop
 	 * a request (see below), and an early return here made "write host again"
@@ -787,7 +801,11 @@ static void smb2_typec_apply_role(struct smb2_chip *chip, enum usb_role role)
 			smb2_otg_disable(chip);
 	}
 
-	chip->typec_role = role;
+	WRITE_ONCE(chip->typec_role, role);
+	if (prev != role && (prev == USB_ROLE_HOST || role == USB_ROLE_HOST)) {
+		smb2_reset_usb_source(chip);
+		mod_delayed_work(system_wq, &chip->status_change_work, msecs_to_jiffies(200));
+	}
 }
 
 /*
@@ -1151,7 +1169,7 @@ static void smb2_typec_poll(struct work_struct *work)
 
 		/* Cache follows the decision unconditionally - a stale cache is
 		 * what left the port hosting with the boost off before. */
-		chip->typec_role = role;
+		WRITE_ONCE(chip->typec_role, role);
 		if (chip->typec_settle)
 			chip->typec_settle--;
 
@@ -1162,10 +1180,10 @@ static void smb2_typec_poll(struct work_struct *work)
 		 * device went unnoticed until the cable was re-seated.  Kick the
 		 * classification ourselves.
 		 */
-		if (prev == USB_ROLE_HOST && role != USB_ROLE_HOST) {
-			chip->apsd_retries = 0;
-			schedule_delayed_work(&chip->status_change_work,
-					      msecs_to_jiffies(200));
+		if (prev != role && (prev == USB_ROLE_HOST || role == USB_ROLE_HOST)) {
+			smb2_reset_usb_source(chip);
+			mod_delayed_work(system_wq, &chip->status_change_work,
+					 msecs_to_jiffies(200));
 		}
 	}
 
@@ -1221,6 +1239,26 @@ static void smb2_sync_usb_extcon(struct smb2_chip *chip, int online)
 	extcon_set_state_sync(chip->usb_extcon, EXTCON_USB, !!online);
 }
 
+static int smb2_apsd_type(unsigned int result)
+{
+	result &= APSD_RESULT_STATUS_MASK;
+	switch (result) {
+	case SDP_CHARGER_BIT:
+		return POWER_SUPPLY_USB_TYPE_SDP;
+	case CDP_CHARGER_BIT:
+		return POWER_SUPPLY_USB_TYPE_CDP;
+	case DCP_CHARGER_BIT:
+	case DCP_CHARGER_BIT | QC_2P0_BIT:
+	case DCP_CHARGER_BIT | QC_3P0_BIT:
+	case OCP_CHARGER_BIT:
+	case FLOAT_CHARGER_BIT:
+		return POWER_SUPPLY_USB_TYPE_DCP;
+	default:
+		/* DONE may precede a valid, unambiguous result. */
+		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	}
+}
+
 static int smb2_apsd_get_charger_type(struct smb2_chip *chip, int *val)
 {
 	unsigned int apsd_stat, stat;
@@ -1249,13 +1287,13 @@ static int smb2_apsd_get_charger_type(struct smb2_chip *chip, int *val)
 		return rc;
 	}
 
-	stat &= APSD_RESULT_STATUS_MASK;
-
-	if (stat & CDP_CHARGER_BIT)
+	if (chip->is_smb5)
+		*val = smb2_apsd_type(stat);
+	else if (stat & CDP_CHARGER_BIT)
 		*val = POWER_SUPPLY_USB_TYPE_CDP;
 	else if (stat & (DCP_CHARGER_BIT | OCP_CHARGER_BIT | FLOAT_CHARGER_BIT))
 		*val = POWER_SUPPLY_USB_TYPE_DCP;
-	else /* SDP_CHARGER_BIT (or others) */
+	else
 		*val = POWER_SUPPLY_USB_TYPE_SDP;
 
 	return 0;
@@ -1363,8 +1401,9 @@ static inline int smb2_get_current_limit(struct smb2_chip *chip,
 	return rc;
 }
 
-static int smb2_set_current_limit(struct smb2_chip *chip, unsigned int val)
+static int smb2_program_icl(struct smb2_chip *chip, unsigned int val)
 {
+	unsigned int mode;
 	unsigned char val_raw;
 	int rc;
 
@@ -1384,10 +1423,15 @@ static int smb2_set_current_limit(struct smb2_chip *chip, unsigned int val)
 	if (!chip->is_smb5)
 		return 0;
 
-	/* Keep the USBIN on the charge path rather than the 5V/500mA one. */
+	/* USB3 selection changes the USB51 setting from 500 to 900 mA. */
+	if (val > SDP_CURRENT_UA)
+		mode = USBIN_MODE_CHG_BIT;
+	else
+		mode = val == SDP_CURRENT_UA ? USB51_MODE_BIT : 0;
+
 	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
-				USB51_MODE_BIT | USBIN_MODE_CHG_BIT,
-				USBIN_MODE_CHG_BIT);
+				CFG_USB3P0_SEL_BIT | USB51_MODE_BIT | USBIN_MODE_CHG_BIT,
+				mode);
 	if (rc)
 		return rc;
 
@@ -1404,7 +1448,7 @@ static int smb2_set_current_limit(struct smb2_chip *chip, unsigned int val)
 	if (rc)
 		return rc;
 
-	if (val > 500000) {
+	if (val > SDP_CURRENT_UA) {
 		/*
 		 * High-current mode: honour the value above instead of the
 		 * APSD result.  Without this the adapter stays clamped to the
@@ -1432,30 +1476,144 @@ static int smb2_set_current_limit(struct smb2_chip *chip, unsigned int val)
 					ICL_OVERRIDE_CMD_BIT,
 					ICL_OVERRIDE_CMD_BIT);
 	} else {
-		/* Back to hardware auto for the low-current cases. */
+		/* Select the USB51 limit without the high-current APSD override. */
 		rc = regmap_update_bits(chip->regmap,
 					chip->base + USBIN_LOAD_CFG,
 					ICL_OVERRIDE_AFTER_APSD_BIT, 0);
 		if (!rc)
 			rc = regmap_update_bits(chip->regmap,
 					chip->base + CMD_ICL_OVERRIDE,
-					ICL_OVERRIDE_CMD_BIT, 0);
+					ICL_OVERRIDE_CMD_BIT, ICL_OVERRIDE_CMD_BIT);
 	}
 
 	return rc;
 }
 
+static unsigned int smb2_usb_budget(struct smb2_chip *chip, int type)
+{
+	switch (type) {
+	case POWER_SUPPLY_USB_TYPE_CDP:
+		return CDP_CURRENT_UA;
+	case POWER_SUPPLY_USB_TYPE_DCP:
+		return chip->is_smb5 ? 3000000 : DCP_CURRENT_UA;
+	default:
+		return SDP_CURRENT_UA;
+	}
+}
+
+static int smb2_set_current_limit(struct smb2_chip *chip, unsigned int val)
+{
+	int rc;
+
+	guard(mutex)(&chip->icl_lock);
+	/* With USB3 disabled the USB51 selector encodes only 100 or 500 mA. */
+	if (chip->is_smb5 && val < SDP_CURRENT_UA && val != 100000)
+		return -EINVAL;
+	if (chip->is_smb5 && val > smb2_usb_budget(chip, chip->usb_type))
+		return -EINVAL;
+
+	rc = smb2_program_icl(chip, val);
+	if (!rc)
+		chip->icl_ua = val;
+	return rc;
+}
+
+static void smb2_reset_usb_source(struct smb2_chip *chip)
+{
+	guard(mutex)(&chip->icl_lock);
+	atomic_inc(&chip->apsd_generation);
+	WRITE_ONCE(chip->usb_type, POWER_SUPPLY_USB_TYPE_UNKNOWN);
+	chip->icl_ua = SDP_CURRENT_UA;
+	if (chip->is_smb5 && smb2_program_icl(chip, chip->icl_ua))
+		dev_warn(chip->dev, "failed to reset USB input limit\n");
+}
+
+static int smb2_run_apsd(struct smb2_chip *chip, int *type)
+{
+	int count, rc;
+
+	/* The DPDM regulator resets the USB PHY. Borrow it once per attempt. */
+	if (chip->dpdm_reg) {
+		rc = regulator_enable(chip->dpdm_reg);
+		if (rc)
+			return rc;
+	}
+
+	rc = regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
+				APSD_RERUN_BIT, APSD_RERUN_BIT);
+	if (rc)
+		goto out;
+
+	/* Restarting APSD while polling prevents detection from completing. */
+	for (count = 0; count < 20; count++) {
+		msleep(100);
+		if (chip->apsd_seen != atomic_read(&chip->apsd_generation)) {
+			rc = -ECANCELED;
+			break;
+		}
+		rc = smb2_apsd_get_charger_type(chip, type);
+		if (!rc && chip->is_smb5 && *type == POWER_SUPPLY_USB_TYPE_UNKNOWN)
+			rc = -EAGAIN;
+		if (rc != -EAGAIN)
+			break;
+	}
+out:
+	if (chip->dpdm_reg)
+		regulator_disable(chip->dpdm_reg);
+
+	return rc;
+}
+
+static void smb2_retry_online(struct smb2_chip *chip)
+{
+	/* A boot-time cable may already be present before the path settles. */
+	if (chip->is_smb5 && chip->online_retries < 30) {
+		chip->online_retries++;
+		schedule_delayed_work(&chip->status_change_work, msecs_to_jiffies(1000));
+	}
+}
+
 static void smb2_status_change_work(struct work_struct *work)
 {
-	unsigned int charger_type, current_ua;
+	unsigned int current_ua, present;
+	int charger_type, generation;
 	int usb_online = 0;
-	int count, rc;
+	int rc;
 	struct smb2_chip *chip;
 
 	chip = container_of(work, struct smb2_chip, status_change_work.work);
 
-	smb2_get_prop_usb_online(chip, &usb_online);
+	guard(mutex)(&chip->detection_lock);
+	generation = atomic_read(&chip->apsd_generation);
+	if (generation != chip->apsd_seen) {
+		chip->apsd_seen = generation;
+		chip->apsd_retries = 0;
+		chip->online_retries = 0;
+		if (READ_ONCE(chip->cp_active) && chip->cp_generation != generation)
+			smb2_cp_stop(chip, "source changed");
+		chip->cp_failed = false;
+		chip->cp_retries = 0;
+	}
+
+	if (chip->is_smb5 && READ_ONCE(chip->typec_role) == USB_ROLE_HOST)
+		return;
+
+	rc = smb2_get_prop_usb_online(chip, &usb_online);
+	if (rc) {
+		smb2_retry_online(chip);
+		return;
+	}
 	if (!usb_online) {
+		/* A suspended or temporarily invalid path need not mean unplug. */
+		if (chip->is_smb5) {
+			rc = regmap_read(chip->regmap, chip->base + INT_RT_STS, &present);
+			if (rc || (present & USBIN_PLUGIN_RT_STS_BIT)) {
+				smb2_retry_online(chip);
+				return;
+			}
+			if (READ_ONCE(chip->usb_type) != POWER_SUPPLY_USB_TYPE_UNKNOWN)
+				smb2_reset_usb_source(chip);
+		}
 		if (chip->cp_active)
 			smb2_cp_stop(chip, "unplugged");
 		if (READ_ONCE(chip->charge_full) ||
@@ -1468,113 +1626,73 @@ static void smb2_status_change_work(struct work_struct *work)
 		chip->cp_failed = false;	/* fresh plug may work */
 		chip->cp_gate_logged = false;
 		chip->cp_retries = 0;
-		/* The adapter may already be attached at boot before the power
-		 * path settles; keep retrying instead of relying on a plug
-		 * interrupt that never comes for a boot-time cable. */
-		if (chip->is_smb5 && chip->online_retries < 30) {
-			chip->online_retries++;
-			schedule_delayed_work(&chip->status_change_work,
-					      msecs_to_jiffies(1000));
-		}
+		smb2_retry_online(chip);
 		return;
 	}
-	chip->online_retries = 0;
 
 	/* The adapter is online: (re)start the software JEITA monitor. */
 	mod_delayed_work(system_wq, &chip->jeita_work, 0);
-
-	/* Release Dp/Dm from the USB PHY so the charger can run APSD/QC. */
-	if (chip->dpdm_reg) {
-		rc = regulator_enable(chip->dpdm_reg);
-		if (rc < 0)
-			dev_warn(chip->dev, "failed to enable DPDM: %d\n", rc);
-	}
+	if (chip->cp_active)
+		return;
 
 	/*
-	 * APSD is asynchronous. Kick it once and then poll while Dp/Dm stay
-	 * released. Writing APSD_RERUN on every iteration restarts the
-	 * detection before it can finish, so the DTC status bit never
-	 * completes and the adapter is never classified (input then stays at
-	 * the low USB default and the battery slowly discharges).
+	 * Resume can queue this work again on a live USB connection. Restore
+	 * the limit without taking the data lines away from the host.
+	 * A fresh plug or an OTG role change always gets a new classification.
 	 */
-	regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
-			   APSD_RERUN_BIT, APSD_RERUN_BIT);
-	for (count = 0; count < 20; count++) {
-		msleep(100);
-		rc = smb2_apsd_get_charger_type(chip, &charger_type);
-		if (rc != -EAGAIN)
-			break;
-		dev_dbg(chip->dev, "charger type not ready yet (%d)\n",
-			count);
-	}
-
-	if (chip->dpdm_reg)
-		regulator_disable(chip->dpdm_reg);
-
-	if (rc == -EAGAIN) {
-		unsigned int apsd = 0;
-
-		regmap_read(chip->regmap, chip->base + APSD_STATUS, &apsd);
-		if (chip->apsd_retries == 0)
-			dev_info(chip->dev, "apsd not ready: status=%#x\n",
-				 apsd);
-		if (chip->is_smb5 &&
-		    chip->apsd_retries < SMB2_APSD_MAX_RETRIES) {
-			chip->apsd_retries++;
-			schedule_delayed_work(&chip->status_change_work,
-					      msecs_to_jiffies(2000));
+	if (chip->is_smb5 && READ_ONCE(chip->usb_type) == POWER_SUPPLY_USB_TYPE_SDP) {
+		charger_type = POWER_SUPPLY_USB_TYPE_SDP;
+	} else {
+		rc = smb2_run_apsd(chip, &charger_type);
+		if (rc == -ECANCELED)
+			return;
+		if (rc == -EAGAIN && chip->is_smb5) {
+			charger_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		} else if (rc) {
+			dev_err(chip->dev, "get charger type failed: %d\n", rc);
+			smb2_retry_online(chip);
+			return;
 		}
+	}
+
+	if (smb2_get_prop_usb_online(chip, &usb_online) || !usb_online) {
+		smb2_retry_online(chip);
 		return;
 	}
 
-	if (rc < 0) {
-		dev_err(chip->dev, "get charger type failed: %d\n", rc);
+	scoped_guard(mutex, &chip->icl_lock) {
+		if (generation != atomic_read(&chip->apsd_generation))
+			return;
+
+		/* A timed-out rerun must not discard this cable's known limit. */
+		if (charger_type == POWER_SUPPLY_USB_TYPE_UNKNOWN) {
+			current_ua = chip->icl_ua;
+		} else {
+			WRITE_ONCE(chip->usb_type, charger_type);
+			current_ua = smb2_usb_budget(chip, charger_type);
+		}
+		chip->icl_ua = current_ua;
+		rc = smb2_program_icl(chip, current_ua);
+	}
+	if (rc) {
+		dev_err(chip->dev, "failed to set USB input limit: %d\n", rc);
+		smb2_retry_online(chip);
 		return;
 	}
-
-	switch (charger_type) {
-	case POWER_SUPPLY_USB_TYPE_CDP:
-		current_ua = CDP_CURRENT_UA;
-		break;
-	case POWER_SUPPLY_USB_TYPE_DCP:
-		/* SMB5 boards pair this with charge pumps and expect the
-		 * plain USB path to use the full DCP budget. */
-		current_ua = chip->is_smb5 ? 3000000 : DCP_CURRENT_UA;
-		break;
-	case POWER_SUPPLY_USB_TYPE_SDP:
-	default:
-		/* Don't throttle a misclassified wall charger down to the USB
-		 * spec 500mA on SMB5 boards. */
-		current_ua = chip->is_smb5 ? 1500000 : SDP_CURRENT_UA;
-		break;
-	}
-
-	WRITE_ONCE(chip->icl_ua, current_ua);
-	smb2_set_current_limit(chip, current_ua);
+	chip->online_retries = 0;
 	dev_info(chip->dev, "APSD: charger type %s, input limit %uuA\n",
 		 charger_type == POWER_SUPPLY_USB_TYPE_DCP ? "DCP" :
 		 charger_type == POWER_SUPPLY_USB_TYPE_CDP ? "CDP" :
 		 charger_type == POWER_SUPPLY_USB_TYPE_SDP ? "SDP" : "unknown",
 		 current_ua);
 
-	/*
-	 * Do NOT ask a QC adapter for 9V.  On nabu the high-voltage path is the
-	 * LN8000 charge pump, which needs its own regulation loop; without it
-	 * the port is left at 9.6V with the input limit collapsed to 100mA and
-	 * the battery discharging (measured), while 5V charges fine.  Stay at
-	 * 5V until the pump path is wired up.
-	 */
-
-	/* SMB5: an adapter that was already attached at boot can be
-	 * mis-classified as SDP before D+/D- settle. Retry so the QC/HVDCP
-	 * handshake is performed without requiring a re-plug. */
-	if (chip->is_smb5 && charger_type == POWER_SUPPLY_USB_TYPE_SDP &&
-	    chip->apsd_retries < SMB2_APSD_MAX_RETRIES) {
+	/* Retry unsettled results only. Never borrow D+/D- again for an SDP. */
+	if (charger_type != POWER_SUPPLY_USB_TYPE_UNKNOWN) {
+		chip->apsd_retries = 0;
+	} else if (chip->is_smb5 && chip->apsd_retries < SMB2_APSD_MAX_RETRIES) {
 		chip->apsd_retries++;
 		schedule_delayed_work(&chip->status_change_work,
 				      msecs_to_jiffies(2000));
-	} else {
-		chip->apsd_retries = 0;
 	}
 
 	power_supply_changed(chip->chg_psy);
@@ -1584,7 +1702,8 @@ static void smb2_status_change_work(struct work_struct *work)
 	 * over.  It re-checks every safety gate itself and quietly falls back
 	 * to this 5V path when anything does not line up.
 	 */
-	if (chip->is_smb5 && !chip->cp_active)
+	if (chip->is_smb5 && charger_type == POWER_SUPPLY_USB_TYPE_DCP &&
+	    !chip->cp_active)
 		schedule_delayed_work(&chip->cp_work,
 				      msecs_to_jiffies(2000));
 }
@@ -1721,12 +1840,13 @@ static void smb2_jeita_work(struct work_struct *work)
 	    temp >= SMB2_JEITA_HARD_COLD && temp < SMB2_JEITA_HARD_HOT &&
 	    cur <= -100000) {
 		if (chip->fake_chg_retries++ >= 1) {
-			unsigned int icl_ua = READ_ONCE(chip->icl_ua);
+			unsigned int icl_ua;
 
+			guard(mutex)(&chip->icl_lock);
+			icl_ua = chip->icl_ua;
 			chip->fake_chg_retries = 0;
 			if (!icl_ua)
-				icl_ua = chip->is_smb5 ? 1500000 :
-							 SDP_CURRENT_UA;
+				icl_ua = SDP_CURRENT_UA;
 			dev_info(chip->dev,
 				 "fake charging detected (batt %d uA): re-applying ICL %u uA\n",
 				 cur, icl_ua);
@@ -1738,7 +1858,7 @@ static void smb2_jeita_work(struct work_struct *work)
 			 * Fall through so JEITA enforcement and rescheduling
 			 * still run.
 			 */
-			smb2_set_current_limit(chip, icl_ua);
+			smb2_program_icl(chip, icl_ua);
 		}
 	} else {
 		chip->fake_chg_retries = 0;
@@ -1775,11 +1895,13 @@ static void smb2_jeita_work(struct work_struct *work)
 	 * Do not re-enable the SMB5 buck while the LN8000 charge pump owns
 	 * the battery path on the 9V rail.
 	 */
-	if (READ_ONCE(chip->cp_active) || READ_ONCE(chip->cp_requested))
-		goto resched;
+	scoped_guard(mutex, &chip->icl_lock) {
+		if (READ_ONCE(chip->cp_active) || READ_ONCE(chip->cp_requested))
+			goto resched;
 
-	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
-			   CHARGING_ENABLE_CMD_BIT, CHARGING_ENABLE_CMD_BIT);
+		regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+				   CHARGING_ENABLE_CMD_BIT, CHARGING_ENABLE_CMD_BIT);
+	}
 
 	if (temp < SMB2_JEITA_TEMP_LOW)
 		fcc_ua = SMB2_JEITA_LOW_FCC_UA;
@@ -1898,14 +2020,10 @@ static int smb2_set_property(struct power_supply *psy,
 			     const union power_supply_propval *val)
 {
 	struct smb2_chip *chip = power_supply_get_drvdata(psy);
-	int rc;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
-		rc = smb2_set_current_limit(chip, val->intval);
-		if (!rc)
-			WRITE_ONCE(chip->icl_ua, val->intval);
-		return rc;
+		return smb2_set_current_limit(chip, val->intval);
 	default:
 		dev_err(chip->dev, "No setter for property: %d\n", psp);
 		return -EINVAL;
@@ -1959,7 +2077,7 @@ static irqreturn_t smb2_handle_usb_plugin(int irq, void *data)
 	struct smb2_chip *chip = data;
 	int online = 0;
 
-	chip->apsd_retries = 0;
+	smb2_reset_usb_source(chip);
 	if (!smb2_get_prop_usb_online(chip, &online)) {
 		if (!online) {
 			WRITE_ONCE(chip->charge_full, false);
@@ -1970,14 +2088,15 @@ static irqreturn_t smb2_handle_usb_plugin(int irq, void *data)
 	}
 	power_supply_changed(chip->chg_psy);
 
-	schedule_delayed_work(&chip->status_change_work,
-			      msecs_to_jiffies(1500));
+	mod_delayed_work(system_wq, &chip->status_change_work,
+			 READ_ONCE(chip->cp_active) ? 0 : msecs_to_jiffies(1500));
 	/*
 	 * A charger being unplugged is also the moment a device may appear on
 	 * the port: re-evaluate the role now instead of waiting for the idle
 	 * re-arm (which is 30s once things are stable).
 	 */
-	schedule_delayed_work(&chip->typec_work, 0);
+	if (chip->is_smb5)
+		schedule_delayed_work(&chip->typec_work, 0);
 
 	return IRQ_HANDLED;
 }
@@ -2184,21 +2303,11 @@ static int smb2_init_hw(struct smb2_chip *chip)
 				     "failed to set fast-charge current\n");
 
 	if (chip->is_smb5) {
-		/* SMB5-specific: resume USBIN and select the USBIN charge path.
-		 * Without these the charger reports "charging" but the input
-		 * stays suspended and no current flows into the battery. */
-		rc = regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
-					USBIN_SUSPEND_BIT, 0);
+		/* Resume USBIN without assuming a charging port before APSD. */
+		rc = smb2_set_current_limit(chip, SDP_CURRENT_UA);
 		if (rc < 0)
 			return dev_err_probe(chip->dev, rc,
-					     "failed to resume USBIN\n");
-
-		rc = regmap_update_bits(chip->regmap,
-					chip->base + USBIN_ICL_OPTIONS,
-					USBIN_MODE_CHG_BIT, USBIN_MODE_CHG_BIT);
-		if (rc < 0)
-			return dev_err_probe(chip->dev, rc,
-					     "failed to select USBIN charge path\n");
+					     "failed to set default ICL\n");
 
 		/* SMB5 defaults to voltage-based charge inhibit; disable it so
 		 * the battery actually accepts current. */
@@ -2373,14 +2482,6 @@ static int smb2_init_hw(struct smb2_chip *chip)
 			return dev_err_probe(chip->dev, rc,
 					     "failed to configure JEITA\n");
 
-		/* Conservative 1.5A default until APSD classifies the
-		 * charger; AICL will back off if the source is weaker. */
-		rc = regmap_write(chip->regmap,
-				  chip->base + USBIN_CURRENT_LIMIT_CFG,
-				  1500000 / chip->curr_scale);
-		if (rc < 0)
-			return dev_err_probe(chip->dev, rc,
-					     "failed to set default ICL\n");
 	}
 
 	return 0;
@@ -2503,27 +2604,42 @@ static int smb2_batt_get(struct smb2_chip *chip, enum power_supply_property p,
 	return 0;
 }
 
+static bool smb2_cp_source_valid(struct smb2_chip *chip)
+{
+	return chip->cp_generation == atomic_read(&chip->apsd_generation) &&
+	       READ_ONCE(chip->usb_type) == POWER_SUPPLY_USB_TYPE_DCP &&
+	       READ_ONCE(chip->typec_role) != USB_ROLE_HOST;
+}
+
+static int smb2_cp_command(struct smb2_chip *chip, unsigned int command)
+{
+	guard(mutex)(&chip->icl_lock);
+	if (!smb2_cp_source_valid(chip))
+		return -ENODEV;
+	return regmap_write(chip->regmap, chip->base + CMD_HVDCP_2, command);
+}
+
 static void smb2_cp_restore_5v(struct smb2_chip *chip)
 {
+	guard(mutex)(&chip->icl_lock);
 	/* HVDCP off again: plain 5V charging, no QC negotiation */
 	regmap_update_bits(chip->regmap, chip->base + USBIN_OPTIONS_1_CFG,
 			   HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
 			   HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT, 0);
 	regmap_write(chip->regmap, chip->base + USBIN_ADAPTER_ALLOW_CFG,
 		     USBIN_ADAPTER_ALLOW_5V_TO_9V);
+	/* Never send QC commands or restore the old limit on a new cable. */
+	if (!smb2_cp_source_valid(chip))
+		return;
+
 	regmap_write(chip->regmap, chip->base + CMD_HVDCP_2,
 		     HVDCP_FORCE_5V_BIT);
 
-	/* The QC ramp leaves the input limit collapsed (100mA measured);
-	 * restore a full DCP budget so the buck actually charges again. */
-	smb2_set_current_limit(chip, chip->is_smb5 ? 3000000 : DCP_CURRENT_UA);
+	/* The QC ramp can collapse the input limit. Restore this cable's ICL. */
+	smb2_program_icl(chip, chip->icl_ua);
 
-	/* re-classify at 5V: the QC attempt above leaves APSD stale */
-	regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
-			   APSD_RERUN_BIT, APSD_RERUN_BIT);
-	chip->apsd_retries = 0;
-	schedule_delayed_work(&chip->status_change_work,
-			      msecs_to_jiffies(300));
+	/* Let the detection worker run APSD once at 5 V. */
+	mod_delayed_work(system_wq, &chip->status_change_work, msecs_to_jiffies(300));
 }
 
 static void smb2_cp_stop(struct smb2_chip *chip, const char *why)
@@ -2547,10 +2663,9 @@ static void smb2_cp_stop(struct smb2_chip *chip, const char *why)
 	chip->cp_failed = true;
 	power_supply_changed(chip->chg_psy);
 
-	/* hand the battery back to the buck */
-	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
-			   CHARGING_ENABLE_CMD_BIT, CHARGING_ENABLE_CMD_BIT);
 	smb2_cp_restore_5v(chip);
+	/* Recheck temperature before handing the battery back to the buck. */
+	mod_delayed_work(system_wq, &chip->jeita_work, 0);
 }
 
 static int smb2_cp_start(struct smb2_chip *chip)
@@ -2560,6 +2675,10 @@ static int smb2_cp_start(struct smb2_chip *chip)
 
 	if (READ_ONCE(chip->cp_active))
 		return 0;
+
+	chip->cp_generation = atomic_read(&chip->apsd_generation);
+	if (!smb2_cp_source_valid(chip))
+		return -ENODEV;
 
 	if (smb2_cp_psy_get(chip)) {
 		dev_info(chip->dev, "cp: no ln8000 charger present\n");
@@ -2587,13 +2706,17 @@ static int smb2_cp_start(struct smb2_chip *chip)
 	 * behaviour instead: ask for 9V and see whether VBUS actually goes up.
 	 * A non-QC adapter simply stays at 5V and we fall back.
 	 */
-	regmap_update_bits(chip->regmap, chip->base + USBIN_OPTIONS_1_CFG,
-			   HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
-			   HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT,
-			   HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
-			   HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT);
-	regmap_write(chip->regmap, chip->base + USBIN_ADAPTER_ALLOW_CFG,
-		     USBIN_ADAPTER_ALLOW_5V_TO_9V);
+	scoped_guard(mutex, &chip->icl_lock) {
+		if (!smb2_cp_source_valid(chip))
+			return -ENODEV;
+		regmap_update_bits(chip->regmap, chip->base + USBIN_OPTIONS_1_CFG,
+				   HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
+				   HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT,
+				   HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
+				   HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT);
+		regmap_write(chip->regmap, chip->base + USBIN_ADAPTER_ALLOW_CFG,
+			     USBIN_ADAPTER_ALLOW_5V_TO_9V);
+	}
 
 	/*
 	 * Ask for high voltage.  Let the PMIC's autonomous HVDCP mode raise it
@@ -2622,17 +2745,22 @@ static int smb2_cp_start(struct smb2_chip *chip)
 					  (int *)&vbus);
 			if (vbus >= target)
 				break;
-			regmap_write(chip->regmap, chip->base + CMD_HVDCP_2,
-				     HVDCP_SINGLE_INCREMENT_BIT);
+			rc = smb2_cp_command(chip, HVDCP_SINGLE_INCREMENT_BIT);
+			if (rc)
+				goto abort_ramp;
 			msleep(100);
 		}
 
 		if (vbus < SMB2_CP_VBUS_MIN_UV) {
-			regmap_write(chip->regmap, chip->base + CMD_HVDCP_2, 0);
-			regmap_write(chip->regmap, chip->base + CMD_HVDCP_2,
-				     HVDCP_FORCE_9V_BIT);
+			rc = smb2_cp_command(chip, 0);
+			if (!rc)
+				rc = smb2_cp_command(chip, HVDCP_FORCE_9V_BIT);
+			if (rc)
+				goto abort_ramp;
 			for (i = 0; i < 20; i++) {
 				msleep(100);
+				if (!smb2_cp_source_valid(chip))
+					goto unplug;
 				smb2_get_iio_chan(chip, chip->usb_in_v_chan,
 						  (int *)&vbus);
 				if (vbus >= target)
@@ -2642,8 +2770,9 @@ static int smb2_cp_start(struct smb2_chip *chip)
 
 		/* trim down if the adapter went higher than we need */
 		for (dec = 0; dec < 25 && vbus > target + 400000; dec++) {
-			regmap_write(chip->regmap, chip->base + CMD_HVDCP_2,
-				     HVDCP_SINGLE_DECREMENT_BIT);
+			rc = smb2_cp_command(chip, HVDCP_SINGLE_DECREMENT_BIT);
+			if (rc)
+				goto abort_ramp;
 			msleep(100);
 			smb2_get_iio_chan(chip, chip->usb_in_v_chan,
 					  (int *)&vbus);
@@ -2664,26 +2793,38 @@ static int smb2_cp_start(struct smb2_chip *chip)
 		return -EOPNOTSUPP;
 	}
 
+	if (!smb2_cp_source_valid(chip))
+		goto unplug;
+
 	/* 2. configure the pump before switching it on */
-	smb2_cp_set(chip, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
-		    SMB2_CP_VFLOAT_UV);
-	smb2_cp_set(chip, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
-		    SMB2_CP_IIN_UA);
+	rc = smb2_cp_set(chip, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+			 SMB2_CP_VFLOAT_UV);
+	if (!rc)
+		rc = smb2_cp_set(chip, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, SMB2_CP_IIN_UA);
+	if (rc || vbus > SMB2_CP_VBUS_MAX_UV) {
+		smb2_cp_restore_5v(chip);
+		return rc ?: -EOVERFLOW;
+	}
 
 	/*
 	 * Mark the pump requested before disabling the buck so smb2_jeita_work
 	 * cannot re-enable the buck mid-handoff and smb2_cp_stop() restores 5V
 	 * charging if enabling the pump fails.
 	 */
-	WRITE_ONCE(chip->charge_full, false);
-	WRITE_ONCE(chip->cp_requested, true);
+	scoped_guard(mutex, &chip->icl_lock) {
+		if (!smb2_cp_source_valid(chip))
+			goto unplug;
+		WRITE_ONCE(chip->charge_full, false);
+		WRITE_ONCE(chip->cp_requested, true);
 
-	/* 3. the buck must not charge from the same 9V rail */
-	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
-			   CHARGING_ENABLE_CMD_BIT, 0);
+		/* 3. the buck must not charge from the same 9V rail */
+		rc = regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+					CHARGING_ENABLE_CMD_BIT, 0);
+	}
 
 	/* 4. run the pump */
-	rc = smb2_cp_set(chip, POWER_SUPPLY_PROP_PRESENT, 1);
+	if (!rc)
+		rc = smb2_cp_set(chip, POWER_SUPPLY_PROP_PRESENT, 1);
 	if (rc) {
 		dev_warn(chip->dev, "cp: enable failed: %d\n", rc);
 		smb2_cp_stop(chip, "enable failed");
@@ -2692,6 +2833,10 @@ static int smb2_cp_start(struct smb2_chip *chip)
 
 	chip->cp_ibat_ua = 0;
 	WRITE_ONCE(chip->cp_active, true);
+	if (!smb2_cp_source_valid(chip)) {
+		smb2_cp_stop(chip, "source changed during enable");
+		return -ENODEV;
+	}
 	chip->cp_taper = 0;
 	power_supply_changed(chip->chg_psy);
 	dev_info(chip->dev, "cp: running, VBUS %u uV, IIN %u uA, VFLOAT %u uV\n",
@@ -2700,6 +2845,12 @@ static int smb2_cp_start(struct smb2_chip *chip)
 	schedule_delayed_work(&chip->cp_work,
 			      msecs_to_jiffies(SMB2_CP_POLL_MS));
 	return 0;
+
+unplug:
+	rc = -ENODEV;
+abort_ramp:
+	smb2_cp_restore_5v(chip);
+	return rc;
 }
 
 static void smb2_cp_work(struct work_struct *work)
@@ -2708,6 +2859,12 @@ static void smb2_cp_work(struct work_struct *work)
 		container_of(work, struct smb2_chip, cp_work.work);
 	unsigned int vbus = 0;
 	int online = 0, ibat = 0, temp = 0, cap = 0, rc;
+
+	guard(mutex)(&chip->detection_lock);
+	if (chip->cp_active && !smb2_cp_source_valid(chip)) {
+		smb2_cp_stop(chip, "source changed");
+		return;
+	}
 
 	if (!chip->cp_active) {
 		int type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
@@ -2859,6 +3016,7 @@ static ssize_t cp_enable_store(struct device *dev,
 	if (kstrtoint(buf, 0, &val))
 		return -EINVAL;
 
+	guard(mutex)(&chip->detection_lock);
 	if (val) {
 		rc = smb2_cp_start(chip);
 		if (rc)
@@ -3003,6 +3161,33 @@ static ssize_t aicl_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(aicl);
 
+static struct attribute *smb5_attrs[] = {
+	&dev_attr_typec_regs.attr,
+	&dev_attr_typec_role.attr,
+	&dev_attr_cp_enable.attr,
+	&dev_attr_chg_regs.attr,
+	&dev_attr_icl_ua.attr,
+	&dev_attr_aicl.attr,
+	NULL,
+};
+
+static const struct attribute_group smb5_group = {
+	.attrs = smb5_attrs,
+};
+
+static void smb2_disable_work(void *data)
+{
+	struct smb2_chip *chip = data;
+
+	/* Workers can requeue one another. Disable them before releasing supplies. */
+	if (chip->is_smb5) {
+		disable_delayed_work_sync(&chip->typec_work);
+		disable_delayed_work_sync(&chip->cp_work);
+	}
+	disable_delayed_work_sync(&chip->status_change_work);
+	disable_delayed_work_sync(&chip->jeita_work);
+}
+
 static int smb2_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
@@ -3031,7 +3216,9 @@ static int smb2_probe(struct platform_device *pdev)
 	chip->power_path_reg = data->power_path_reg;
 	chip->bat_ov_bit = data->bat_ov_bit;
 	chip->is_smb5 = data->is_smb5;
-	chip->icl_ua = chip->is_smb5 ? 1500000 : SDP_CURRENT_UA;
+	mutex_init(&chip->icl_lock);
+	mutex_init(&chip->detection_lock);
+	chip->icl_ua = SDP_CURRENT_UA;
 	chip->jeita_health = POWER_SUPPLY_HEALTH_GOOD;
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
@@ -3095,18 +3282,6 @@ static int smb2_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to get battery info\n");
 
-	rc = devm_delayed_work_autocancel(chip->dev, &chip->status_change_work,
-					  smb2_status_change_work);
-	if (rc)
-		return dev_err_probe(chip->dev, rc,
-				     "Failed to init status change work\n");
-
-	rc = devm_delayed_work_autocancel(chip->dev, &chip->jeita_work,
-					  smb2_jeita_work);
-	if (rc)
-		return dev_err_probe(chip->dev, rc,
-				     "Failed to init JEITA work\n");
-
 	fv_uv = chip->batt_info->voltage_max_design_uv;
 	if (chip->fv_max_uv && fv_uv > chip->fv_max_uv)
 		fv_uv = chip->fv_max_uv;
@@ -3118,11 +3293,6 @@ static int smb2_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
 
 	rc = smb2_init_irq(chip, &irq, "bat-ov", smb2_handle_batt_overvoltage);
-	if (rc < 0)
-		return rc;
-
-	rc = smb2_init_irq(chip, &chip->cable_irq, "usb-plugin",
-			   smb2_handle_usb_plugin);
 	if (rc < 0)
 		return rc;
 
@@ -3149,6 +3319,30 @@ static int smb2_probe(struct platform_device *pdev)
 		}
 	}
 
+	/* A plug IRQ may immediately queue the role and detection workers. */
+	if (chip->is_smb5) {
+		chip->otg_vbus = devm_regulator_get_optional(chip->dev, "usb-vbus");
+		if (IS_ERR(chip->otg_vbus))
+			chip->otg_vbus = NULL;
+
+		INIT_DELAYED_WORK(&chip->typec_work, smb2_typec_poll);
+		INIT_DELAYED_WORK(&chip->cp_work, smb2_cp_work);
+		chip->typec_mode = -1;	/* force the first poll to program DRP */
+		chip->typec_dbg_left = 20;
+		smb2_typec_init(chip);
+		chip->cp_auto = cp_auto;
+	}
+	INIT_DELAYED_WORK(&chip->status_change_work, smb2_status_change_work);
+	INIT_DELAYED_WORK(&chip->jeita_work, smb2_jeita_work);
+	rc = devm_add_action_or_reset(chip->dev, smb2_disable_work, chip);
+	if (rc)
+		return rc;
+
+	rc = smb2_init_irq(chip, &chip->cable_irq, "usb-plugin",
+			   smb2_handle_usb_plugin);
+	if (rc < 0)
+		return rc;
+
 	/*
 	 * Register the device as a wakeup source and arm the cable IRQ by
 	 * hand in .suspend.
@@ -3166,43 +3360,9 @@ static int smb2_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, chip);
 
 	if (chip->is_smb5) {
-		/* obtained on the first typec poll: dwc3 registers its role
-		 * switch after this driver probes */
-		chip->role_sw = NULL;
-
-		chip->otg_vbus = devm_regulator_get_optional(chip->dev,
-							    "usb-vbus");
-		if (IS_ERR(chip->otg_vbus))
-			chip->otg_vbus = NULL;
-
-		chip->typec_role = USB_ROLE_NONE;
-		chip->typec_force = USB_ROLE_NONE;
-		chip->typec_mode = -1;	/* force the first poll to program DRP */
-		chip->typec_dbg_left = 20;
-		rc = devm_delayed_work_autocancel(chip->dev, &chip->typec_work,
-						  smb2_typec_poll);
+		rc = devm_device_add_group(chip->dev, &smb5_group);
 		if (rc)
-			return dev_err_probe(chip->dev, rc,
-					     "Failed to init Type-C work\n");
-		rc = devm_delayed_work_autocancel(chip->dev, &chip->cp_work,
-						  smb2_cp_work);
-		if (rc)
-			return dev_err_probe(chip->dev, rc,
-					     "Failed to init CP work\n");
-		smb2_typec_init(chip);
-		chip->cp_auto = cp_auto;
-		if (device_create_file(chip->dev, &dev_attr_typec_regs))
-			dev_warn(chip->dev, "no typec_regs attribute\n");
-		if (device_create_file(chip->dev, &dev_attr_typec_role))
-			dev_warn(chip->dev, "no typec_role attribute\n");
-		if (device_create_file(chip->dev, &dev_attr_cp_enable))
-			dev_warn(chip->dev, "no cp_enable attribute\n");
-		if (device_create_file(chip->dev, &dev_attr_chg_regs))
-			dev_warn(chip->dev, "no chg_regs attribute\n");
-		if (device_create_file(chip->dev, &dev_attr_icl_ua))
-			dev_warn(chip->dev, "no icl_ua attribute\n");
-		if (device_create_file(chip->dev, &dev_attr_aicl))
-			dev_warn(chip->dev, "no aicl attribute\n");
+			dev_warn(chip->dev, "failed to create SMB5 attributes: %d\n", rc);
 		/* Automatic role detection is a 2 s poll.  The old "no polling"
 		 * default existed only because the Type-C registers were read at
 		 * the wrong address; with that fixed the poll is what makes the
