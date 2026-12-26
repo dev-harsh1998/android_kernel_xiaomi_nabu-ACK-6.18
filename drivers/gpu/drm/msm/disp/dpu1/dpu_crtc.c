@@ -1533,14 +1533,7 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		dpu_pstate->needs_dirtyfb = needs_dirtyfb;
 	}
 
-	rc = dpu_core_perf_crtc_check(crtc, crtc_state);
-	if (rc) {
-		DPU_ERROR("crtc%d failed performance check %d\n",
-				crtc->base.id, rc);
-		return rc;
-	}
-
-	return 0;
+	return dpu_core_perf_crtc_check(crtc, crtc_state);
 }
 
 static enum drm_mode_status dpu_crtc_mode_valid(struct drm_crtc *crtc,
