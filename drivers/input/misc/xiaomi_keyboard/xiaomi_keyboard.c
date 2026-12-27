@@ -68,6 +68,7 @@ static irqreturn_t xiaomi_keyboard_irq_func(int irq, void *data)
 	struct xiaomi_keyboard_data *kbdata = data;
 
 	pm_wakeup_event(&kbdata->pdev->dev, 500);
+	xiaomi_keyboard_request_state_query();
 	return IRQ_HANDLED;
 }
 
@@ -280,19 +281,21 @@ static int xiaomi_keyboard_pm_resume(struct device *dev)
 
 static void xiaomi_keyboard_pm_complete(struct device *dev)
 {
-	bool need_work;
+	bool need_work, powered;
 
 	if (!mdata)
 		return;
 
 	mutex_lock(&mdata->lock);
 	mdata->dev_pm_suspended = false;
-	need_work = (mdata->user_enabled && !mdata->lid_is_closed) !=
-		    mdata->powered_on;
+	powered = mdata->powered_on;
+	need_work = (mdata->user_enabled && !mdata->lid_is_closed) != powered;
 	mutex_unlock(&mdata->lock);
 
 	if (need_work)
 		schedule_work(&mdata->state_work);
+	else if (powered)
+		xiaomi_keyboard_request_state_query();
 }
 
 static const struct dev_pm_ops xiaomi_keyboard_pm_ops = {
