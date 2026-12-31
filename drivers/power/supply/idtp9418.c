@@ -352,16 +352,20 @@ static int idtp9418_stop_hardware(struct idtp9418_device_info *di)
 
 static void idtp9418_cutoff(struct idtp9418_device_info *di)
 {
-	bool was_on;
+	enum idtp9418_tx_state previous;
 
 	lockdep_assert_held(&di->lock);
-	was_on = di->charge.tx == IDTP9418_TX_ON;
+	previous = di->charge.tx;
 	idtp9418_set_reverse_gpio(di, false);
 	idtp9418_tx_off(&di->charge);
 	di->resume_tx = false;
-	/* Detach and failed startup already have their own FIFO records. */
-	if (was_on && di->charge.session)
-		idtp9418_push_event(di, IDTP9418_STATE_COMPLETE);
+	/* Detach has its own record. A watchdog can also interrupt startup. */
+	if (di->charge.session) {
+		if (previous == IDTP9418_TX_STARTING)
+			idtp9418_push_event(di, IDTP9418_STATE_ATTACHING);
+		else if (previous == IDTP9418_TX_ON)
+			idtp9418_push_event(di, IDTP9418_STATE_COMPLETE);
+	}
 	idtp9418_changed(di);
 	idtp9418_relax(di);
 }
@@ -627,18 +631,16 @@ static void idtp9418_hall_irq_work(struct work_struct *work)
 
 		if (c->tx != IDTP9418_TX_STARTING || idtp9418_expired(di, now)) {
 			started = false;
+		} else if (!started) {
+			/* TX_EN may have succeeded despite a failed mode read. */
+			idtp9418_cutoff(di);
 		} else {
-			if (started) {
-				c->tx = IDTP9418_TX_ON;
-				c->handshake = ktime_add_ms(now, REVERSE_DPING_CHECK_DELAY_MS);
-				idtp9418_arm(di);
-				if (gpiod_get_value(di->irq_gpiod) != 1)
-					idtp9418_queue_irq(di);
-				idtp9418_changed(di);
-			} else {
-				/* TX_EN may have succeeded despite a failed mode read. */
-				idtp9418_cutoff(di);
-			}
+			c->tx = IDTP9418_TX_ON;
+			c->handshake = ktime_add_ms(now, REVERSE_DPING_CHECK_DELAY_MS);
+			idtp9418_arm(di);
+			if (gpiod_get_value(di->irq_gpiod) != 1)
+				idtp9418_queue_irq(di);
+			idtp9418_changed(di);
 			idtp9418_push_event(di, IDTP9418_STATE_ATTACHING);
 		}
 	}
@@ -702,12 +704,17 @@ static void idtp9418_irq_work(struct work_struct *work)
 		goto fault;
 
 	int_val = get_unaligned_le32(int_buf);
+	/* Cut both outputs on this unconditional stop before any further I2C. */
+	if (int_val & INT_GET_DPING)
+		goto dping;
 	dev_dbg(di->dev, "TX interrupts: %#x\n", int_val);
 	if (idtp9418_clear_irq(di, int_buf))
 		goto fault;
 	fsleep(5000);
 	if (idtp9418_read_buffer(di, REG_SYS_INT, verify, 4) < 0)
 		goto fault;
+	if (get_unaligned_le32(verify) & INT_GET_DPING)
+		goto dping;
 	if (int_val && get_unaligned_le32(verify) == int_val) {
 		/* Do not acknowledge a new fault that arrived after our read. */
 		if (idtp9418_clear_irq(di, int_buf))
@@ -717,11 +724,6 @@ static void idtp9418_irq_work(struct work_struct *work)
 
 	if (!idtp9418_online(di))
 		return;
-
-	if (int_val & INT_GET_DPING) {
-		dev_info(di->dev, "TRX get dping, disable reverse charging\n");
-		goto fault;
-	}
 
 	if (int_val & INT_EPT_TYPE) {
 		ept = idtp9418_get_ept_type(di);
@@ -776,6 +778,11 @@ static void idtp9418_irq_work(struct work_struct *work)
 		if (gpiod_get_value(di->irq_gpiod) != 1)
 			idtp9418_queue_irq(di);
 	}
+	return;
+
+dping:
+	idtp9418_reverse_stop(di);
+	dev_info(di->dev, "TRX get dping, stopping reverse charging\n");
 	return;
 
 fault:
