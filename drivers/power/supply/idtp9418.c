@@ -509,24 +509,18 @@ static void idtp9418_charge_monitor_work(struct work_struct *work)
 	idtp9418_stop_hardware(di);
 }
 
-#define EPT_FATAL_MASK \
-	(EPT_FOD | EPT_CMD | EPT_OCP | EPT_OVP | EPT_LVP | EPT_OTP | EPT_POCP)
-
-static int idtp9418_get_ept_type(struct idtp9418_device_info *di)
+/* Only communication timeouts permit a new handshake on the same TX attempt. */
+static bool idtp9418_ept_fault(struct idtp9418_device_info *di)
 {
-	int rc;
-	u8 buf[2] = { 0 };
-	u16 ept_val;
+	u8 buf[2];
+	u16 cause;
 
-	rc = idtp9418_read_buffer(di, REG_EPT_TYPE, buf, 2);
-	if (rc < 0) {
-		dev_err(di->dev, "read tx ept type error: %d\n", rc);
-		return rc;
-	}
+	if (idtp9418_read_buffer(di, REG_EPT_TYPE, buf, sizeof(buf)) < 0)
+		return true;
 
-	ept_val = buf[0] | (buf[1] << 8);
-	dev_info(di->dev, "tx ept type: 0x%04x\n", ept_val);
-	return ept_val;
+	cause = get_unaligned_le16(buf);
+	dev_dbg(di->dev, "TX EPT cause: %#x\n", cause);
+	return !cause || (cause & ~(EPT_CEP_TIMEOUT | EPT_RPP_TIMEOUT));
 }
 
 static void idtp9418_detach(struct idtp9418_device_info *di)
@@ -684,9 +678,10 @@ static void idtp9418_irq_work(struct work_struct *work)
 	struct idtp9418_device_info *di =
 		container_of(work, struct idtp9418_device_info, irq_work.work);
 	struct idtp9418_charge *c = &di->charge;
-	u8 int_buf[4], verify[4], mac[MAC_LEN];
-	int ret, ept = 0;
-	u32 int_val, epoch;
+	u8 int_buf[4], verify[4], mac[MAC_LEN] = {};
+	u32 int_val, pending, epoch;
+	bool timeout;
+	int ret;
 
 	scoped_guard(spinlock_irqsave, &di->lock) {
 		epoch = di->irq_epoch;
@@ -707,15 +702,21 @@ static void idtp9418_irq_work(struct work_struct *work)
 	/* Cut both outputs on this unconditional stop before any further I2C. */
 	if (int_val & INT_GET_DPING)
 		goto dping;
+	if ((int_val & INT_EPT_TYPE) && idtp9418_ept_fault(di))
+		goto fault;
 	dev_dbg(di->dev, "TX interrupts: %#x\n", int_val);
 	if (idtp9418_clear_irq(di, int_buf))
 		goto fault;
 	fsleep(5000);
 	if (idtp9418_read_buffer(di, REG_SYS_INT, verify, 4) < 0)
 		goto fault;
-	if (get_unaligned_le32(verify) & INT_GET_DPING)
+	pending = get_unaligned_le32(verify);
+	if (pending & INT_GET_DPING)
 		goto dping;
-	if (int_val && get_unaligned_le32(verify) == int_val) {
+	/* A fault may have arrived during ACK, even after a benign timeout. */
+	if ((pending & INT_EPT_TYPE) && idtp9418_ept_fault(di))
+		goto fault;
+	if (int_val && pending == int_val) {
 		/* Do not acknowledge a new fault that arrived after our read. */
 		if (idtp9418_clear_irq(di, int_buf))
 			goto fault;
@@ -725,15 +726,9 @@ static void idtp9418_irq_work(struct work_struct *work)
 	if (!idtp9418_online(di))
 		return;
 
-	if (int_val & INT_EPT_TYPE) {
-		ept = idtp9418_get_ept_type(di);
-		if (ept < 0 || (ept & EPT_FATAL_MASK)) {
-			dev_info(di->dev, "TX mode in ept, disable reverse charging\n");
-			goto fault;
-		}
-	}
-
-	if ((int_val & INT_GET_BLE_ADDR) && idtp9418_read_buffer(di, REG_MAC_ADDR, mac, MAC_LEN))
+	timeout = (int_val | pending) & INT_EPT_TYPE;
+	if (!timeout && (int_val & INT_GET_BLE_ADDR) &&
+	    idtp9418_read_buffer(di, REG_MAC_ADDR, mac, MAC_LEN))
 		memset(mac, 0, MAC_LEN);
 
 	scoped_guard(spinlock_irqsave, &di->lock) {
@@ -768,7 +763,7 @@ static void idtp9418_irq_work(struct work_struct *work)
 			if (!had_addr || (int_val & (INT_INIT_TX | INT_START_DPING)))
 				di->report_after = settle;
 		}
-		if (ept & (EPT_CEP_TIMEOUT | EPT_RPP_TIMEOUT))
+		if (timeout)
 			idtp9418_forget_receiver(c);
 		if (previous != c->soc)
 			idtp9418_changed(di);
