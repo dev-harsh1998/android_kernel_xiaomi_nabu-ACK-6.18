@@ -1636,7 +1636,9 @@ static void nt36523_sleep(struct panel_info *pinfo)
 			dev_warn(pinfo->panel.dev, "dual DSI sleep failed: %d/%d\n", off, sleep);
 			nabu_disarm(pinfo);
 		}
-		goto wait;
+		/* Keep the full sleep interval before the late gesture command. */
+		usleep_range(70000, 71000);
+		goto done;
 	}
 
 	for (i = 0; i < DSI_NUM_MIN + pinfo->desc->is_dual_dsi; i++) {
@@ -1651,9 +1653,9 @@ static void nt36523_sleep(struct panel_info *pinfo)
 		mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	}
 
-wait:
 	/* Also covers the controller's 50 ms sleep-to-reset interval. */
 	msleep(70);
+done:
 	pinfo->display_on = false;
 }
 

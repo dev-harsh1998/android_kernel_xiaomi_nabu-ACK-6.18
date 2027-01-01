@@ -212,7 +212,8 @@ static bool nvt_gesture_enter(struct nvt_ts_data *ts)
 	ret = nvt_gesture_transfer(ts, 2, false);
 	if (ret)
 		return false;
-	msleep(20);
+	/* Do not clear the IRQ latch until the entry delay has elapsed. */
+	usleep_range(20000, 21000);
 	return nvt_interval_current(ts) && !READ_ONCE(ts->dev_pm_suspend);
 }
 
