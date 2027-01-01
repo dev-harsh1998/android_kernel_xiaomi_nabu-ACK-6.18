@@ -9,6 +9,7 @@
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 #include <linux/debugfs.h>
+#include <linux/iopoll.h>
 #include <linux/kthread.h>
 #include <linux/seq_file.h>
 
@@ -1374,6 +1375,20 @@ out:
 	mutex_unlock(&dpu_enc->enc_lock);
 }
 
+static bool dpu_encoder_shared_video_ctl(struct dpu_encoder_virt *dpu_enc)
+{
+	struct dpu_encoder_phys *master = dpu_enc->cur_master;
+	struct dpu_encoder_phys *slave = dpu_enc->cur_slave;
+
+	return dpu_enc->num_phys_encs == 2 && dpu_enc->disp_info.intf_type == INTF_DSI &&
+	       master && slave && master->intf_mode == INTF_MODE_VIDEO &&
+	       slave->intf_mode == INTF_MODE_VIDEO && master->hw_ctl &&
+	       master->hw_ctl == slave->hw_ctl;
+}
+
+static void dpu_encoder_cleanup_pipeline(struct dpu_encoder_phys *phys_enc,
+					 struct dpu_encoder_phys *slave);
+
 static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 					struct drm_atomic_state *state)
 {
@@ -1407,13 +1422,27 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 
 	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_PRE_STOP);
 
-	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
-		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+	if (dpu_encoder_shared_video_ctl(dpu_enc)) {
+		struct dpu_encoder_phys *master = dpu_enc->cur_master;
+		struct dpu_encoder_phys *slave = dpu_enc->cur_slave;
+		bool active = master->enable_state != DPU_ENC_DISABLED ||
+			      slave->enable_state != DPU_ENC_DISABLED;
 
-		if (phys->ops.disable)
-			phys->ops.disable(phys);
+		/* Only the master waits for the last vblank. */
+		slave->ops.disable(slave);
+		master->ops.disable(master);
+
+		/* Either disable can return early after a partial enable. */
+		if (active)
+			dpu_encoder_cleanup_pipeline(master, slave);
+	} else {
+		for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+			struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+			if (phys->ops.disable)
+				phys->ops.disable(phys);
+		}
 	}
-
 
 	/* after phys waits for frame-done, should be no more frames pending */
 	if (atomic_xchg(&dpu_enc->frame_done_timeout_ms, 0)) {
@@ -2261,49 +2290,11 @@ static void dpu_encoder_unprep_dsc(struct dpu_encoder_virt *dpu_enc)
 	}
 }
 
-/**
- * dpu_encoder_helper_phys_cleanup - helper to cleanup dpu pipeline
- * @phys_enc: Pointer to physical encoder structure
- */
-void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
+static void dpu_encoder_cleanup_intf(struct dpu_encoder_phys *phys_enc)
 {
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
 	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
 	struct dpu_hw_intf_cfg intf_cfg = { 0 };
-	int i;
-	struct dpu_encoder_virt *dpu_enc;
-
-	dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
-
-	ctl->ops.reset(ctl);
-
-	dpu_encoder_helper_reset_mixers(phys_enc);
-
-	/*
-	 * TODO: move the once-only operation like CTL flush/trigger
-	 * into dpu_encoder_virt_disable() and all operations which need
-	 * to be done per phys encoder into the phys_disable() op.
-	 */
-	if (phys_enc->hw_wb) {
-		/* disable the PP block */
-		if (phys_enc->hw_wb->ops.bind_pingpong_blk)
-			phys_enc->hw_wb->ops.bind_pingpong_blk(phys_enc->hw_wb, PINGPONG_NONE);
-
-		/* mark WB flush as pending */
-		if (ctl->ops.update_pending_flush_wb)
-			ctl->ops.update_pending_flush_wb(ctl, phys_enc->hw_wb->idx);
-	} else {
-		for (i = 0; i < dpu_enc->num_phys_encs; i++) {
-			if (dpu_enc->phys_encs[i] && phys_enc->hw_intf->ops.bind_pingpong_blk)
-				phys_enc->hw_intf->ops.bind_pingpong_blk(
-						dpu_enc->phys_encs[i]->hw_intf,
-						PINGPONG_NONE);
-
-			/* mark INTF flush as pending */
-			if (ctl->ops.update_pending_flush_intf)
-				ctl->ops.update_pending_flush_intf(ctl,
-						dpu_enc->phys_encs[i]->hw_intf->idx);
-		}
-	}
 
 	if (phys_enc->hw_pp && phys_enc->hw_pp->ops.setup_dither)
 		phys_enc->hw_pp->ops.setup_dither(phys_enc->hw_pp, NULL);
@@ -2349,10 +2340,87 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 
 	if (ctl->ops.reset_intf_cfg)
 		ctl->ops.reset_intf_cfg(ctl, &intf_cfg);
+}
+
+static bool dpu_encoder_timing_off(struct dpu_hw_intf *master, struct dpu_hw_intf *slave)
+{
+	struct dpu_hw_intf_status left = {}, right = {};
+
+	master->ops.get_status(master, &left);
+	slave->ops.get_status(slave, &right);
+	return !left.is_en && !right.is_en;
+}
+
+static void dpu_encoder_wait_timing_off(struct dpu_hw_intf *master, struct dpu_hw_intf *slave)
+{
+	bool stopped;
+
+	/* A slave without its own vblank can finish later than the master. */
+	if (!master || !slave || !master->ops.get_status || !slave->ops.get_status ||
+	    read_poll_timeout(dpu_encoder_timing_off, stopped, stopped, 1000,
+			      KICKOFF_TIMEOUT_MS * USEC_PER_MSEC, false, master, slave)) {
+		msm_dsi_panel_powerdown_failed();
+		DPU_ERROR("bonded timing stop unconfirmed\n");
+	}
+}
+
+static void dpu_encoder_cleanup_pipeline(struct dpu_encoder_phys *phys_enc,
+					 struct dpu_encoder_phys *slave)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
+	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
+	int i;
+
+	if (slave) {
+		dpu_encoder_wait_timing_off(phys_enc->hw_intf, slave->hw_intf);
+		if (atomic_xchg(&phys_enc->pending_kickoff_cnt, 0))
+			msm_dsi_panel_powerdown_failed();
+		if (atomic_xchg(&slave->pending_kickoff_cnt, 0))
+			msm_dsi_panel_powerdown_failed();
+	}
+
+	/* Always try to recover the pipeline, even if timing did not stop. */
+	if (ctl->ops.reset(ctl)) {
+		if (slave)
+			msm_dsi_panel_powerdown_failed();
+		DPU_ERROR("ctl %d reset failed during cleanup\n", ctl->idx);
+	}
+
+	dpu_encoder_helper_reset_mixers(phys_enc);
+
+	if (phys_enc->hw_wb) {
+		if (phys_enc->hw_wb->ops.bind_pingpong_blk)
+			phys_enc->hw_wb->ops.bind_pingpong_blk(phys_enc->hw_wb, PINGPONG_NONE);
+
+		if (ctl->ops.update_pending_flush_wb)
+			ctl->ops.update_pending_flush_wb(ctl, phys_enc->hw_wb->idx);
+	} else {
+		for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+			struct dpu_hw_intf *intf = dpu_enc->phys_encs[i]->hw_intf;
+
+			if (!intf)
+				continue;
+			if (intf->ops.bind_pingpong_blk)
+				intf->ops.bind_pingpong_blk(intf, PINGPONG_NONE);
+			if (ctl->ops.update_pending_flush_intf)
+				ctl->ops.update_pending_flush_intf(ctl, intf->idx);
+		}
+	}
+
+	dpu_encoder_cleanup_intf(phys_enc);
+	if (slave)
+		dpu_encoder_cleanup_intf(slave);
 
 	ctl->ops.trigger_flush(ctl);
 	ctl->ops.trigger_start(ctl);
 	ctl->ops.clear_pending_flush(ctl);
+}
+
+void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
+{
+	/* A shared video CTL belongs to the virtual encoder until both stops. */
+	if (!dpu_encoder_shared_video_ctl(to_dpu_encoder_virt(phys_enc->parent)))
+		dpu_encoder_cleanup_pipeline(phys_enc, NULL);
 }
 
 void dpu_encoder_helper_phys_setup_cwb(struct dpu_encoder_phys *phys_enc,
