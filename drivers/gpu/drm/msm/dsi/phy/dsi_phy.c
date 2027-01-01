@@ -951,15 +951,13 @@ void msm_dsi_phy_pll_save_state(struct msm_dsi_phy *phy)
 
 int msm_dsi_phy_pll_restore_state(struct msm_dsi_phy *phy)
 {
-	int ret;
-
-	if (phy->cfg->ops.restore_pll_state && phy->state_saved) {
-		ret = phy->cfg->ops.restore_pll_state(phy);
-		if (ret)
-			return ret;
-
-		phy->state_saved = false;
-	}
+	/*
+	 * The other PHY or either host can still fail to start. A retry
+	 * resets this PHY again, without an intervening PLL save. Keep
+	 * the snapshot valid until the next normal power-off replaces it.
+	 */
+	if (phy->cfg->ops.restore_pll_state && phy->state_saved)
+		return phy->cfg->ops.restore_pll_state(phy);
 
 	return 0;
 }
