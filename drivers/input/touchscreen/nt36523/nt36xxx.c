@@ -529,8 +529,11 @@ static int nvt_apply_pen(struct nvt_ts_data *ts, bool retry)
 	if (!retry)
 		msleep(35);
 	ret = nvt_set_page(ts, ts->mmap->EVENT_BUF_ADDR);
-	if (!ret)
+	if (!ret) {
 		ret = nvt_write(ts, EVENT_MAP_HOST_CMD, cmd, sizeof(cmd));
+		/* A failed transfer may still have reached the host command byte. */
+		ts->pen_command = ktime_get();
+	}
 	if (!ret) {
 		ts->pen_applied = true;
 		ts->pen_retries = 0;
@@ -607,6 +610,18 @@ out:
 	return count;
 }
 
+static void nvt_unblank(struct nvt_ts_data *ts, bool probe)
+{
+	guard(mutex)(&ts->gesture.policy_lock);
+	/* A concurrent DRM notification always wins over the probe snapshot. */
+	if (probe && atomic_cmpxchg(&ts->panel_awake, -1, 1) != -1)
+		return;
+	if (probe || atomic_xchg(&ts->panel_awake, 1) != 1)
+		ts->gesture.startup = NVT_STARTUP_PENDING;
+	if (!nvt_should_abort_spi(ts))
+		queue_delayed_work(ts->event_wq, &ts->resume_work, 0);
+}
+
 static void nvt_resume_work(struct work_struct *work)
 {
 	static const unsigned int retry_ms[] = { 20, 500, 2000 };
@@ -664,6 +679,9 @@ failed:
 		ts->init_failed = true;
 	}
 out:
+	/* Close normal reporting before a queued IRQ or retry can take lock. */
+	scoped_guard(mutex, &ts->gesture.policy_lock)
+		nvt_finish_startup(ts);
 	mutex_unlock(&ts->lock);
 }
 
@@ -671,15 +689,18 @@ out:
  * The caller closes its gate first. Drain all producers under the mutex
  * before cancelling their work. The IRQ thread never waits for this work.
  */
-static bool nvt_quiesce(struct nvt_ts_data *ts, bool powerdown, bool gesture)
+static bool nvt_quiesce(struct nvt_ts_data *ts, bool powerdown, u64 generation)
 {
-	bool sleep;
+	bool sleep, gesture;
 	int ret;
 
+	/* A cancelled, queued first attempt will never signal from its worker. */
+	scoped_guard(mutex, &ts->gesture.policy_lock)
+		nvt_finish_startup(ts);
 	mutex_lock(&ts->lock);
 	nvt_gesture_disarm(ts);
 	sleep = powerdown && ts->awake;
-	gesture = gesture && nvt_gesture_begin(ts);
+	gesture = generation && nvt_gesture_begin(ts, generation);
 	nvt_invalidate(ts, gesture);
 	ts->watchdog_reason = 0;
 	ts->trace_recovery = false;
@@ -715,13 +736,15 @@ static int nvt_drm_notifier_callback(struct notifier_block *self,
 {
 	struct nvt_ts_data *ts = container_of(self, struct nvt_ts_data, drm_notif);
 	enum drm_notifier_data blank;
+	u64 generation;
 
 	if (!data)
 		return NOTIFY_DONE;
 	switch (event) {
 	case NABU_TOUCH_QUIESCE:
+		generation = nvt_gesture_prepare(ts);
 		atomic_set(&ts->panel_awake, 0);
-		*(bool *)data = nvt_quiesce(ts, true, true);
+		*(bool *)data = nvt_quiesce(ts, true, generation);
 		return NOTIFY_OK;
 	case NABU_TOUCH_ARM:
 		*(bool *)data = nvt_gesture_arm(ts);
@@ -748,11 +771,9 @@ static int nvt_drm_notifier_callback(struct notifier_block *self,
 	blank = *(enum drm_notifier_data *)data;
 	if (event == MI_DRM_EARLY_EVENT_BLANK && blank == MI_DRM_BLANK_POWERDOWN) {
 		atomic_set(&ts->panel_awake, 0);
-		nvt_quiesce(ts, true, false);
+		nvt_quiesce(ts, true, 0);
 	} else if (event == MI_DRM_EVENT_BLANK && blank == MI_DRM_BLANK_UNBLANK) {
-		atomic_set(&ts->panel_awake, 1);
-		if (!nvt_should_abort_spi(ts))
-			queue_delayed_work(ts->event_wq, &ts->resume_work, 0);
+		nvt_unblank(ts, false);
 	}
 	return NOTIFY_OK;
 }
@@ -763,14 +784,17 @@ static int nvt_pm_suspend(struct device *dev)
 	struct nvt_ts_data *ts = dev_get_drvdata(dev);
 
 	WRITE_ONCE(ts->gesture.irq_seen, false);
-	WRITE_ONCE(ts->dev_pm_suspend, true);
+	scoped_guard(mutex, &ts->gesture.policy_lock) {
+		WRITE_ONCE(ts->dev_pm_suspend, true);
+		nvt_finish_startup(ts);
+	}
 	if (nvt_gesture_suspend(ts))
 		return 0;
 	if (!ts->pm_irq_disabled) {
 		disable_irq(ts->client->irq);
 		ts->pm_irq_disabled = true;
 	}
-	nvt_quiesce(ts, false, false);
+	nvt_quiesce(ts, false, 0);
 	return 0;
 }
 
@@ -779,6 +803,11 @@ static int nvt_pm_resume(struct device *dev)
 	struct nvt_ts_data *ts = dev_get_drvdata(dev);
 
 	if (ts->pm_irq_disabled) {
+		/* A cold PM restart need not receive another DRM unblank. */
+		scoped_guard(mutex, &ts->gesture.policy_lock) {
+			if (atomic_read(&ts->panel_awake) == 1 && !ts->stopping)
+				ts->gesture.startup = NVT_STARTUP_PENDING;
+		}
 		enable_irq(ts->client->irq);
 		ts->pm_irq_disabled = false;
 	}
@@ -984,10 +1013,10 @@ static int nvt_ts_probe(struct spi_device *client)
 #endif
 	if (ts->pen_support)
 		nvt_init_pen_attr(ts);
-	/* A concurrent notification always wins over the late-probe snapshot. */
-	if (atomic_cmpxchg(&ts->panel_awake, -1, blank == MI_DRM_BLANK_UNBLANK) == -1 &&
-	    blank == MI_DRM_BLANK_UNBLANK)
-		queue_delayed_work(ts->event_wq, &ts->resume_work, 0);
+	if (blank == MI_DRM_BLANK_UNBLANK)
+		nvt_unblank(ts, true);
+	else
+		atomic_cmpxchg(&ts->panel_awake, -1, 0);
 	return 0;
 }
 
@@ -998,10 +1027,12 @@ static void nvt_ts_stop(struct spi_device *client)
 	if (!ts->event_wq)
 		return;
 	/* Serialize teardown with final gesture admission and key delivery. */
-	scoped_guard(mutex, &ts->gesture.policy_lock)
+	scoped_guard(mutex, &ts->gesture.policy_lock) {
 		WRITE_ONCE(ts->stopping, true);
+		nvt_finish_startup(ts);
+	}
 	/* Keep the panel barrier registered until all existing SPI has drained. */
-	nvt_quiesce(ts, false, false);
+	nvt_quiesce(ts, false, 0);
 	nvt_gesture_destroy(ts);
 #if IS_REACHABLE(CONFIG_DRM)
 	mi_drm_unregister_client(&ts->drm_notif);

@@ -23,6 +23,8 @@
 #define NVT_STORM_EDGES		8
 #define NVT_BUDGET_MS		60000
 #define NVT_BUDGET_EDGES	24
+#define NVT_STARTUP_WAIT_MS	500
+#define NVT_PEN_SETTLE_US	35000
 
 static bool nvt_lid_open(void)
 {
@@ -109,6 +111,7 @@ void nvt_gesture_disarm(struct nvt_ts_data *ts)
 	nvt_drop_wake(ts);
 }
 
+/* Panel rechecks take the lifecycle lock. Never queue them ahead of startup. */
 static void nvt_policy_work(struct work_struct *work)
 {
 	struct nvt_ts_data *ts = container_of(work, struct nvt_ts_data, gesture.policy_work);
@@ -123,6 +126,31 @@ static void nvt_policy_work(struct work_struct *work)
 	}
 	/* Also rechecks the interval if a new display cycle won the race. */
 	nvt_revoke_panel();
+}
+
+void nvt_finish_startup(struct nvt_ts_data *ts)
+{
+	struct nvt_gesture *g = &ts->gesture;
+
+	lockdep_assert_held(&g->policy_lock);
+	if (g->startup == NVT_STARTUP_WAITING) {
+		atomic_set(&ts->panel_awake, 0);
+		complete(&g->startup_done);
+	}
+	g->startup = NVT_STARTUP_IDLE;
+}
+
+static void nvt_revoke_gesture(struct nvt_ts_data *ts)
+{
+	struct nvt_gesture *g = &ts->gesture;
+
+	lockdep_assert_held(&g->policy_lock);
+	g->generation++;
+	if (g->startup == NVT_STARTUP_WAITING)
+		nvt_finish_startup(ts);
+	if (g->suspending)
+		pm_system_wakeup();
+	queue_work(system_freezable_wq, &g->policy_work);
 }
 
 static int nvt_preference(struct notifier_block *nb, unsigned long enable, void *unused)
@@ -147,10 +175,7 @@ static int nvt_preference(struct notifier_block *nb, unsigned long enable, void 
 			}
 		}
 	} else {
-		g->generation++;
-		if (g->suspending)
-			pm_system_wakeup();
-		queue_work(ts->event_wq, &g->policy_work);
+		nvt_revoke_gesture(ts);
 	}
 	return NOTIFY_OK;
 }
@@ -163,31 +188,56 @@ static int nvt_lid(struct notifier_block *nb, unsigned long code, void *state)
 	if (code != SW_LID)
 		return NOTIFY_DONE;
 	guard(mutex)(&g->policy_lock);
-	if (g->lid_open && (!state || *(int *)state) && g->requested) {
-		g->generation++;
-		if (g->suspending)
-			pm_system_wakeup();
-		queue_work(ts->event_wq, &g->policy_work);
-	}
+	if (g->lid_open && (!state || *(int *)state) && g->requested)
+		nvt_revoke_gesture(ts);
 	g->lid_open = state && !*(int *)state;
 	return NOTIFY_OK;
 }
 
-/* Snapshot before invalidating the normal reporting lifetime. */
-bool nvt_gesture_begin(struct nvt_ts_data *ts)
+/*
+ * A rapid reblank can arrive during the firmware upload. Let the first
+ * ordinary attempt finish while the panel still supplies video timing.
+ * Never flush retries or wait for a frozen queue during DRM PM prepare.
+ * DRM serializes the sole waiter with the next unblank.
+ */
+u64 nvt_gesture_prepare(struct nvt_ts_data *ts)
+{
+	struct nvt_gesture *g = &ts->gesture;
+	u64 generation;
+
+	scoped_guard(mutex, &g->policy_lock) {
+		if (!g->registered || !nvt_requested(ts) || nvt_should_abort_spi(ts) ||
+		    !nvt_bus_ready(ts))
+			return 0;
+		generation = ++g->generation;
+		if (g->startup != NVT_STARTUP_PENDING)
+			return generation;
+		if (pm_suspend_in_progress())
+			return 0;
+		reinit_completion(&g->startup_done);
+		g->startup = NVT_STARTUP_WAITING;
+	}
+
+	/* The caller closes the gate immediately, even on timeout. */
+	if (!wait_for_completion_timeout(&g->startup_done, msecs_to_jiffies(NVT_STARTUP_WAIT_MS)))
+		return 0;
+	return generation;
+}
+
+bool nvt_gesture_begin(struct nvt_ts_data *ts, u64 generation)
 {
 	struct nvt_gesture *g = &ts->gesture;
 
 	lockdep_assert_held(&ts->lock);
 	if (!g->registered || !ts->gesture_fw || !ts->awake || !ts->irq_enabled ||
 	    ts->watchdog_count || ts->read_errors || ts->lost_fingers || ts->lost_pen ||
-	    ts->init_failed || ts->pm_irq_disabled || g->irq_wake ||
-	    READ_ONCE(ts->dev_pm_suspend) || !nvt_bus_ready(ts))
+	    ts->init_failed || g->irq_wake || !nvt_bus_ready(ts))
 		return false;
 	guard(mutex)(&g->policy_lock);
-	if (!nvt_requested(ts))
+	if (READ_ONCE(ts->dev_pm_suspend) || ts->pm_irq_disabled ||
+	    g->generation != generation || !nvt_requested(ts))
 		return false;
-	g->interval = ++g->generation;
+	g->interval = generation;
 	return true;
 }
 
@@ -210,9 +260,14 @@ static int nvt_gesture_page(struct nvt_ts_data *ts, u32 page)
 
 bool nvt_gesture_enter(struct nvt_ts_data *ts)
 {
+	s64 delay;
 	int ret;
 
 	lockdep_assert_held(&ts->lock);
+	/* A reblank can follow the pen write on the same host command byte. */
+	delay = NVT_PEN_SETTLE_US - ktime_us_delta(ktime_get(), ts->pen_command);
+	if (delay > 0)
+		usleep_range(delay, delay + 1000);
 	if (!ts->irq_enabled || ts->gesture.armed || !nvt_lid_open() ||
 	    nvt_gesture_page(ts, ts->mmap->EVENT_BUF_ADDR))
 		return false;
@@ -290,14 +345,13 @@ bool nvt_gesture_arm(struct nvt_ts_data *ts)
 	}
 	synchronize_irq(ts->client->irq);
 	guard(mutex)(&ts->lock);
-	if (!nvt_lid_open() || !nvt_bus_ready(ts) ||
-	    READ_ONCE(ts->dev_pm_suspend) || !ts->irq_enabled || g->armed ||
+	if (!nvt_lid_open() || !nvt_bus_ready(ts) || !ts->irq_enabled || g->armed ||
 	    atomic_read(&ts->panel_awake))
 		return false;
 
-	/* Serialize final admission with revocation, after the live lid read. */
+	/* Serialize admission with suspend and revocation after the live lid read. */
 	guard(mutex)(&g->policy_lock);
-	if (!nvt_interval_current_locked(ts))
+	if (READ_ONCE(ts->dev_pm_suspend) || !nvt_interval_current_locked(ts))
 		return false;
 
 	g->last_key = 0;
@@ -318,7 +372,7 @@ static void nvt_gesture_fault(struct nvt_ts_data *ts)
 	if (READ_ONCE(ts->dev_pm_suspend))
 		pm_system_wakeup();
 	nvt_gesture_disarm(ts);
-	queue_work(ts->event_wq, &ts->gesture.policy_work);
+	queue_work(system_freezable_wq, &ts->gesture.policy_work);
 }
 
 /* A wake IRQ is evidence of an edge only. Do not synthesize a key here. */
@@ -538,6 +592,7 @@ void nvt_gesture_init(struct nvt_ts_data *ts)
 	int ret;
 
 	mutex_init(&g->policy_lock);
+	init_completion(&g->startup_done);
 	INIT_WORK(&g->policy_work, nvt_policy_work);
 	INIT_DELAYED_WORK(&g->report_work, nvt_gesture_report);
 	if (!IS_REACHABLE(CONFIG_KEYBOARD_GPIO) || !IS_REACHABLE(CONFIG_DRM) ||

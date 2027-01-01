@@ -20,6 +20,7 @@
 #define _LINUX_NVT_TOUCH_H
 
 #include <linux/atomic.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/input.h>
 #include <linux/kobject.h>
@@ -74,6 +75,14 @@ struct nvt_gesture {
 	bool lid_open;
 	bool suspending;
 	u64 generation;
+
+	/* Only the first normal startup may delay a gesture blank. */
+	struct completion startup_done;
+	enum {
+		NVT_STARTUP_IDLE,
+		NVT_STARTUP_PENDING,
+		NVT_STARTUP_WAITING,
+	} startup;
 
 	/* The primary handler timestamps the edge before waking the IRQ thread. */
 	atomic64_t irq_time;
@@ -143,6 +152,7 @@ struct nvt_ts_data {
 	unsigned long next_recovery;
 	unsigned long finger_release_at;
 	unsigned long pen_release_at;
+	ktime_t pen_command;
 	bool pen_support;
 	bool pen_input_dev_enable;
 	bool pen_applied;
@@ -199,7 +209,9 @@ u8 nvt_point_checksum(const u8 *data);
 
 void nvt_gesture_init(struct nvt_ts_data *ts);
 void nvt_gesture_destroy(struct nvt_ts_data *ts);
-bool nvt_gesture_begin(struct nvt_ts_data *ts);
+void nvt_finish_startup(struct nvt_ts_data *ts);
+u64 nvt_gesture_prepare(struct nvt_ts_data *ts);
+bool nvt_gesture_begin(struct nvt_ts_data *ts, u64 generation);
 bool nvt_gesture_enter(struct nvt_ts_data *ts);
 bool nvt_gesture_arm(struct nvt_ts_data *ts);
 bool nvt_gesture_valid(struct nvt_ts_data *ts);
