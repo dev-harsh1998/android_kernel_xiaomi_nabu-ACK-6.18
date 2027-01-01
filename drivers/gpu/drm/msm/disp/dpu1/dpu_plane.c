@@ -1566,6 +1566,20 @@ static void dpu_plane_atomic_update(struct drm_plane *plane,
 	if (!new_state->visible) {
 		_dpu_plane_atomic_disable(plane);
 	} else {
+		const struct drm_plane_state *old_state =
+			drm_atomic_get_old_plane_state(state, plane);
+		const struct dpu_plane_state *old_pstate = to_dpu_plane_state(old_state);
+		struct dpu_plane_state *pstate = to_dpu_plane_state(new_state);
+
+		/*
+		 * VBIF priorities belong to the physical SSPP. Virtual planes
+		 * can acquire different pipes after the plane check, even if
+		 * their real-time classification stays the same.
+		 */
+		if (!old_state->visible || old_pstate->pipe.sspp != pstate->pipe.sspp ||
+		    old_pstate->r_pipe.sspp != pstate->r_pipe.sspp)
+			pstate->needs_qos_remap = true;
+
 		dpu_plane_sspp_atomic_update(plane, new_state);
 	}
 }
