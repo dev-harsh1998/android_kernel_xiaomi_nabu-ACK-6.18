@@ -239,13 +239,13 @@ static bool nvt_gesture_scanning(struct nvt_ts_data *ts)
 {
 	const u8 *data = ts->rbuf + 1 + DUMMY_BYTES;
 	const size_t len = 1 + DUMMY_BYTES + NVT_SCAN_COUNT_OFFSET + 1;
-	int i, first = -1;
+	int i, limit = 8, first = -1;
 	bool running = false;
 
 	lockdep_assert_held(&ts->lock);
 	if (nvt_gesture_page(ts, NVT_SCAN_STATE))
 		return false;
-	for (i = 0; i < 8; i++) {
+	for (i = 0; i < limit; i++) {
 		/* Avoid sampling at a multiple of the roughly 10 ms scan period. */
 		if (i)
 			usleep_range(15000, 16000);
@@ -253,8 +253,11 @@ static bool nvt_gesture_scanning(struct nvt_ts_data *ts)
 		ts->xbuf[0] = SPI_READ_MASK(NVT_SCAN_STATE);
 		if (nvt_gesture_transfer(ts, len, true))
 			return false;
-		if (data[0] == 2 && data[1] == 0x09)
+		if (data[0] == 2 && data[1] == 0x09) {
+			/* After HS sleep-in, 02 09 can occupy most of the first eight samples. */
+			limit = 16;
 			continue;
+		}
 		if (data[0] != 2 || data[1] != 0x0a) {
 			first = -1;
 			continue;
