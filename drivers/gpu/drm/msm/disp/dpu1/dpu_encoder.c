@@ -1448,8 +1448,9 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 	if (atomic_xchg(&dpu_enc->frame_done_timeout_ms, 0)) {
 		msm_dsi_panel_powerdown_failed();
 		DPU_ERROR("enc%d timeout pending\n", drm_enc->base.id);
-		timer_delete_sync(&dpu_enc->frame_done_timer);
 	}
+	/* An expired callback may already have consumed the timeout. */
+	timer_delete_sync(&dpu_enc->frame_done_timer);
 
 	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_STOP);
 
@@ -1597,11 +1598,13 @@ void dpu_encoder_frame_done_callback(
 		struct dpu_encoder_phys *ready_phys, u32 event)
 {
 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct drm_crtc *crtc;
 	unsigned int i;
 
 	if (event & (DPU_ENCODER_FRAME_EVENT_DONE
 			| DPU_ENCODER_FRAME_EVENT_ERROR
 			| DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)) {
+		guard(spinlock_irqsave)(&dpu_enc->enc_spinlock);
 
 		if (!dpu_enc->frame_busy_mask[0]) {
 			/**
@@ -1624,20 +1627,21 @@ void dpu_encoder_frame_done_callback(
 			}
 		}
 
-		if (!dpu_enc->frame_busy_mask[0]) {
-			atomic_set(&dpu_enc->frame_done_timeout_ms, 0);
-			timer_delete(&dpu_enc->frame_done_timer);
+		if (dpu_enc->frame_busy_mask[0])
+			return;
 
-			dpu_encoder_resource_control(drm_enc,
-					DPU_ENC_RC_EVENT_FRAME_DONE);
-
-			if (dpu_enc->crtc)
-				dpu_crtc_frame_event_cb(dpu_enc->crtc, event);
-		}
+		atomic_set(&dpu_enc->frame_done_timeout_ms, 0);
+		timer_delete(&dpu_enc->frame_done_timer);
 	} else {
-		if (dpu_enc->crtc)
-			dpu_crtc_frame_event_cb(dpu_enc->crtc, event);
+		goto notify;
 	}
+
+	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_FRAME_DONE);
+
+notify:
+	crtc = READ_ONCE(dpu_enc->crtc);
+	if (crtc)
+		dpu_crtc_frame_event_cb(crtc, event);
 }
 
 static void dpu_encoder_off_work(struct work_struct *work)
@@ -2177,10 +2181,14 @@ void dpu_encoder_start_frame_done_timer(struct drm_encoder *drm_enc)
 	timeout_ms = DPU_ENCODER_FRAME_DONE_TIMEOUT_FRAMES * 1000 /
 			drm_mode_vrefresh(&drm_enc->crtc->state->adjusted_mode);
 
+	/* The last frame IRQ can run before kickoff returns. */
+	guard(spinlock_irqsave)(&dpu_enc->enc_spinlock);
+	if (!dpu_enc->frame_busy_mask[0])
+		return;
+
 	atomic_set(&dpu_enc->frame_done_timeout_ms, timeout_ms);
 	mod_timer(&dpu_enc->frame_done_timer,
 			jiffies + msecs_to_jiffies(timeout_ms));
-
 }
 
 /**
@@ -2790,6 +2798,7 @@ static void dpu_encoder_frame_done_timeout(struct timer_list *t)
 	struct dpu_encoder_virt *dpu_enc = timer_container_of(dpu_enc, t,
 							      frame_done_timer);
 	struct drm_encoder *drm_enc = &dpu_enc->base;
+	struct drm_crtc *crtc;
 	u32 event;
 
 	if (!drm_enc->dev) {
@@ -2797,13 +2806,12 @@ static void dpu_encoder_frame_done_timeout(struct timer_list *t)
 		return;
 	}
 
-	if (!dpu_enc->frame_busy_mask[0] || !dpu_enc->crtc) {
-		DRM_DEBUG_KMS("id:%u invalid timeout frame_busy_mask=%lu\n",
-			      DRMID(drm_enc), dpu_enc->frame_busy_mask[0]);
-		return;
-	} else if (!atomic_xchg(&dpu_enc->frame_done_timeout_ms, 0)) {
-		DRM_DEBUG_KMS("id:%u invalid timeout\n", DRMID(drm_enc));
-		return;
+	scoped_guard(spinlock_irqsave, &dpu_enc->enc_spinlock) {
+		crtc = dpu_enc->crtc;
+		/* A new frame may have rearmed this timer after dequeue. */
+		if (timer_pending(t) || !dpu_enc->frame_busy_mask[0] || !crtc ||
+		    !atomic_xchg(&dpu_enc->frame_done_timeout_ms, 0))
+			return;
 	}
 
 	DPU_ERROR_ENC_RATELIMITED(dpu_enc, "frame done timeout\n");
@@ -2813,7 +2821,7 @@ static void dpu_encoder_frame_done_timeout(struct timer_list *t)
 
 	event = DPU_ENCODER_FRAME_EVENT_ERROR;
 	trace_dpu_enc_frame_done_timeout(DRMID(drm_enc), event);
-	dpu_crtc_frame_event_cb(dpu_enc->crtc, event);
+	dpu_crtc_frame_event_cb(crtc, event);
 }
 
 static const struct drm_encoder_helper_funcs dpu_encoder_helper_funcs = {
