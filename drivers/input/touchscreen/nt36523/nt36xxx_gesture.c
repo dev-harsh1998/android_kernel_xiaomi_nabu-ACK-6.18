@@ -278,8 +278,12 @@ void nvt_gesture_irq(struct nvt_ts_data *ts, ktime_t edge)
 		nvt_gesture_fault(ts);
 		return;
 	}
-	if (ktime_before(edge, g->replay_until) ||
-	    ktime_ms_delta(ktime_get_boottime(), edge) >= NVT_WAKE_HOLD_MS)
+	/* The PM hint already consumed this IRQ, even if the packet was bad. */
+	if (ktime_before(edge, g->replay_until)) {
+		g->replay_until = 0;
+		return;
+	}
+	if (ktime_ms_delta(ktime_get_boottime(), edge) >= NVT_WAKE_HOLD_MS)
 		return;
 	/* Read the most recent report, without renewing the first edge's hold. */
 	g->edge_time = edge;
@@ -402,6 +406,7 @@ bool nvt_gesture_suspend(struct nvt_ts_data *ts)
 				g->irq_wake = true;
 				guard(mutex)(&g->policy_lock);
 				if (g->generation == g->interval && nvt_requested(ts)) {
+					g->replay_until = 0;
 					g->suspending = true;
 					if (g->pending)
 						pm_system_wakeup();
@@ -448,9 +453,9 @@ void nvt_gesture_resume(struct nvt_ts_data *ts)
 			cancel_delayed_work(&g->report_work);
 			msleep(NVT_LID_SETTLE_MS);
 			nvt_read_gesture(ts);
-			/* A pending hardware retrigger can follow the PM hint. */
-			if (replay && g->last_key == g->edge_time)
-				g->replay_until = ktime_add_ms(g->last_key, NVT_REPEAT_MS);
+			/* At most one hardware retrigger can follow the PM hint. */
+			if (replay && g->armed)
+				g->replay_until = ktime_add_ms(g->edge_time, NVT_REPEAT_MS);
 		}
 	}
 }
