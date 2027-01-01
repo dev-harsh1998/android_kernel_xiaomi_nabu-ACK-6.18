@@ -1786,6 +1786,7 @@ static void dpu_encoder_helper_hw_reset(struct dpu_encoder_phys *phys_enc)
  */
 static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 {
+	struct dpu_encoder_phys *master = dpu_enc->cur_master;
 	struct dpu_hw_ctl *ctl;
 	uint32_t i, pending_flush;
 	unsigned long lock_flags;
@@ -1795,7 +1796,6 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 	/* update pending counts and trigger kickoff ctl flush atomically */
 	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
 
-	/* don't perform flush/start operations for slave encoders */
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
 		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
 
@@ -1803,6 +1803,16 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 			continue;
 
 		ctl = phys->hw_ctl;
+
+		/*
+		 * Both video interfaces have already staged their bits in the
+		 * shared CTL. Submit once through the master, which receives
+		 * the vblank that retires the flush.
+		 */
+		if (phys->split_role == ENC_ROLE_SLAVE && phys->intf_mode == INTF_MODE_VIDEO &&
+		    master && master->intf_mode == INTF_MODE_VIDEO && master->hw_pp &&
+		    master->enable_state != DPU_ENC_DISABLED && master->hw_ctl == ctl)
+			continue;
 
 		/*
 		 * This is cleared in frame_done worker, which isn't invoked
@@ -1820,14 +1830,10 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 	}
 
 	/* for split flush, combine pending flush masks and send to master */
-	if (pending_flush && dpu_enc->cur_master) {
-		_dpu_encoder_trigger_flush(
-				&dpu_enc->base,
-				dpu_enc->cur_master,
-				pending_flush);
-	}
+	if (pending_flush && master)
+		_dpu_encoder_trigger_flush(&dpu_enc->base, master, pending_flush);
 
-	_dpu_encoder_trigger_start(dpu_enc->cur_master);
+	_dpu_encoder_trigger_start(master);
 
 	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
 }
