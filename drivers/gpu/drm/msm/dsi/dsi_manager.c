@@ -656,6 +656,38 @@ const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi)
 	return msm_dsi->te_source;
 }
 
+/* Only Nabu's bonded output is eligible. A modeset may disable it too. */
+bool msm_dsi_manager_blanking(struct drm_atomic_state *state)
+{
+	struct msm_dsi *master = dsi_mgr_get_dsi(msm_dsim_glb.master_dsi_link_id);
+	struct drm_connector_state *from, *to;
+	struct drm_crtc_state *old, *new;
+	struct drm_connector *conn;
+	int i;
+
+	if (!IS_BONDED_DSI() || !master || master->dev != state->dev || !master->encoder)
+		return false;
+
+	for_each_oldnew_connector_in_state(state, conn, from, to, i) {
+		if (conn->connector_type != DRM_MODE_CONNECTOR_DSI ||
+		    from->best_encoder != master->encoder || !from->crtc)
+			continue;
+		if ((to->crtc && to->crtc != from->crtc) ||
+		    (to->best_encoder && to->best_encoder != master->encoder))
+			return false;
+		old = drm_atomic_get_old_crtc_state(state, from->crtc);
+		new = drm_atomic_get_new_crtc_state(state, from->crtc);
+		return old && new && old->active && !new->active &&
+		       !old->self_refresh_active && !new->self_refresh_active &&
+		       old->encoder_mask == drm_encoder_mask(master->encoder) &&
+		       old->connector_mask == drm_connector_mask(conn) &&
+		       (to->crtc ? new->encoder_mask == old->encoder_mask &&
+				   new->connector_mask == old->connector_mask :
+				   !new->encoder_mask && !new->connector_mask);
+	}
+	return false;
+}
+
 /* The Nabu CSOT panel registers its exact 60/120 Hz mode pair. */
 static DEFINE_MUTEX(dfps_panel_lock);
 static const struct drm_display_mode *dfps_modes;
