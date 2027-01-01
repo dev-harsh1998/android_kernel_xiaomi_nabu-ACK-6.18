@@ -603,8 +603,6 @@ error:
 
 void dsi_link_clk_disable_6g(struct msm_dsi_host *msm_host)
 {
-	/* Drop the performance state vote */
-	dev_pm_opp_set_rate(&msm_host->pdev->dev, 0);
 	clk_disable_unprepare(msm_host->esc_clk);
 	clk_disable_unprepare(msm_host->pixel_clk);
 	clk_disable_unprepare(msm_host->byte_intf_clk);
@@ -2149,10 +2147,10 @@ static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	int ret;
 
+	guard(mutex)(&msm_host->cmd_mutex);
 	if (!msg || !msm_host->power_on)
 		return -EINVAL;
 
-	mutex_lock(&msm_host->cmd_mutex);
 	/*
 	 * Callers that pass MSM_DSI_MSG_SKIP_VIDEO_WAIT are sending commands
 	 * across a timing change; the video-done wait would time out there.
@@ -2161,7 +2159,6 @@ static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 		!!(msg->flags & MSM_DSI_MSG_SKIP_VIDEO_WAIT);
 	ret = msm_dsi_manager_cmd_xfer(msm_host->id, msg);
 	msm_host->skip_video_wait = false;
-	mutex_unlock(&msm_host->cmd_mutex);
 
 	return ret;
 }
@@ -3005,6 +3002,27 @@ static void msm_dsi_sfpb_config(struct msm_dsi_host *msm_host, bool enable)
 			SFPB_GPREG_MASTER_PORT_EN(en));
 }
 
+static void dsi_host_release_link(struct msm_dsi_host *msm_host)
+{
+	struct device *dev = &msm_host->pdev->dev;
+	int ret;
+
+	/*
+	 * Transfers take nested clock references, but the byte clock OPP
+	 * isn't reference counted. Release it only after the host has
+	 * stopped the link clocks. The next power-on must reapply the rate
+	 * after PHY reset even if the mode hasn't changed.
+	 */
+	if (msm_host->cfg_hnd->major == MSM_DSI_VER_MAJOR_6G) {
+		ret = dev_pm_opp_set_rate(dev, 0);
+		if (ret) {
+			dev_err(dev, "failed to drop byte clock OPP: %d\n", ret);
+			msm_dsi_panel_powerdown_failed();
+		}
+	}
+	pm_runtime_put(dev);
+}
+
 int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 			struct msm_dsi_phy_shared_timings *phy_shared_timings,
 			bool is_bonded_dsi, struct msm_dsi_phy *phy)
@@ -3013,6 +3031,7 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	int ret = 0;
 
+	guard(mutex)(&msm_host->cmd_mutex);
 	mutex_lock(&msm_host->dev_mutex);
 	if (msm_host->power_on) {
 		DBG("dsi host already on");
@@ -3030,17 +3049,20 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 	if (ret) {
 		pr_err("%s:Failed to enable vregs.ret=%d\n",
 			__func__, ret);
-		goto unlock_ret;
+		goto fail_disable_sfpb;
 	}
 
-	pm_runtime_get_sync(&msm_host->pdev->dev);
+	ret = pm_runtime_resume_and_get(&msm_host->pdev->dev);
+	if (ret < 0)
+		goto fail_disable_reg;
+
 	ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
 	if (!ret)
 		ret = cfg_hnd->ops->link_clk_enable(msm_host);
 	if (ret) {
 		pr_err("%s: failed to enable link clocks. ret=%d\n",
 		       __func__, ret);
-		goto fail_disable_reg;
+		goto fail_release_link;
 	}
 
 	ret = pinctrl_pm_select_default_state(&msm_host->pdev->dev);
@@ -3061,10 +3083,13 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 
 fail_disable_clk:
 	cfg_hnd->ops->link_clk_disable(msm_host);
-	pm_runtime_put(&msm_host->pdev->dev);
+fail_release_link:
+	dsi_host_release_link(msm_host);
 fail_disable_reg:
 	regulator_bulk_disable(msm_host->cfg_hnd->cfg->num_regulators,
 			       msm_host->supplies);
+fail_disable_sfpb:
+	msm_dsi_sfpb_config(msm_host, false);
 unlock_ret:
 	mutex_unlock(&msm_host->dev_mutex);
 	return ret;
@@ -3075,6 +3100,7 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 
+	guard(mutex)(&msm_host->cmd_mutex);
 	mutex_lock(&msm_host->dev_mutex);
 	if (!msm_host->power_on) {
 		DBG("dsi host already off");
@@ -3086,7 +3112,7 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 	pinctrl_pm_select_sleep_state(&msm_host->pdev->dev);
 
 	cfg_hnd->ops->link_clk_disable(msm_host);
-	pm_runtime_put(&msm_host->pdev->dev);
+	dsi_host_release_link(msm_host);
 
 	regulator_bulk_disable(msm_host->cfg_hnd->cfg->num_regulators,
 			       msm_host->supplies);
