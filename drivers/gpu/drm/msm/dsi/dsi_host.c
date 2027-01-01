@@ -2902,14 +2902,12 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
 }
 
 /*
- * DSI Timing DB: a shadow copy of the video timing registers. Writing 1 to
- * TIMING_DB_MODE latches the following ACTIVE_* / TOTAL writes into that
- * shadow set, writing 0 commits them at the next vsync. The vendor display
- * stack uses it for seamless dynamic fps; mainline only had the timing
- * registers themselves, so a timing change mid-stream used to be applied
- * immediately and produced a torn frame.
+ * The 6G host already advances ctrl_base past the hardware version word.
+ * Convert the hardware offsets here, or DB_MODE hits TPG_DMA_FIFO_RESET
+ * and FLUSH writes DB_MODE instead.
  */
-#define REG_DSI_TIMING_DB_MODE		0x1E8
+#define REG_DSI_TIMING_FLUSH		(0x1e4 - DSI_6G_REG_SHIFT)
+#define REG_DSI_TIMING_DB_MODE		(0x1e8 - DSI_6G_REG_SHIFT)
 
 void msm_dsi_host_dfps_latch(struct mipi_dsi_host *host)
 {
@@ -2940,15 +2938,8 @@ static void dsi_dfps_stage(struct msm_dsi_host *msm_host,
 	drm_mode_copy(msm_host->mode, mode);
 	dsi_timing_setup(msm_host, true);
 
-	/*
-	 * Vendor flushes the shadow timing immediately after programming it
-	 * (dsi_ctrl_hw_cmn.c: "DSI_W32(ctrl, DSI_DSI_TIMING_FLUSH, 0x1)").
-	 * mainline never wrote this register, so the new VFP could sit in the
-	 * shadow cell past the frame boundary - one more frame at the old
-	 * rate, i.e. the short duplicated image on 60 -> 120.
-	 */
-	dsi_write(msm_host, 0x1E4, 0x1);
-
+	/* Flush the shadow timings before the DPU kickoff. */
+	dsi_write(msm_host, REG_DSI_TIMING_FLUSH, 1);
 	wmb();
 }
 
