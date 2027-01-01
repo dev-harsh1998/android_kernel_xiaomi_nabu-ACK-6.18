@@ -373,13 +373,15 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge)
 		mi_drm_notifier_call_chain(MI_DRM_EARLY_EVENT_BLANK, &notifier_data);
 	}
 
-	/*
-	 * Do nothing with the host if it is slave-DSI in case of bonded DSI.
-	 * It is safe to call dsi_mgr_phy_disable() here because a single PHY
-	 * won't be diabled until both PHYs request disable.
-	 */
+	/* Only the bridge which ran pre_enable owns the bonded pair. */
 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
-		goto disable_phy;
+		return;
+
+	/* A failed pre_enable has already unwound the hosts and PHYs. */
+	if (!msm_dsi->phy_enabled) {
+		msm_dsi_panel_powerdown_failed();
+		return;
+	}
 
 	ret = msm_dsi_host_disable(host);
 	if (ret)
@@ -409,7 +411,6 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge)
 								__func__, ret);
 	}
 
-disable_phy:
 	dsi_mgr_phy_disable(id);
 }
 
