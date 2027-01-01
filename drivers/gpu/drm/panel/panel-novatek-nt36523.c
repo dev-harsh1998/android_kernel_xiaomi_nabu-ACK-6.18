@@ -41,6 +41,8 @@ struct panel_info {
 	struct nabu_panel wake_panel;
 	/* Serialize shutdown with panel power and touch notifications. */
 	struct mutex lifecycle_lock;
+	/* Serialize live pen page changes and their result with dimming. */
+	struct mutex page_lock;
 	bool pen_pending;
 	bool sync_failed;
 	bool gesture_pending;
@@ -79,9 +81,8 @@ static inline struct panel_info *to_panel_info(struct drm_panel *panel)
 /*
  * The nabu panel is a TDDI part: its touch controller is clocked off the
  * display timing and has to be told which refresh rate the panel is being
- * switched to. Without the notification its firmware watchdog trips and touch
- * stops scanning until the driver is reloaded - which is exactly what happens
- * when dfps is used without this hook.
+ * switched to. Without the notification its firmware watchdog can trip
+ * and touch can stop scanning until the next panel reset.
  *
  * Byte values are taken verbatim from the stock dtbo
  * (qcom,mdss-dsi-dispparam-pen-120hz-command / -60hz-command): enter page 0x2A,
@@ -112,15 +113,6 @@ static int nabu_sync_pen_fps(u32 fps)
 	memset(msgs, 0, sizeof(msgs));
 	msgs[0].channel = dsi->channel;
 	msgs[0].type = MIPI_DSI_DCS_SHORT_WRITE_PARAM;
-	/*
-	 * vendor runs this command set in LP mode (dsi_lp_mode in the DT):
-	 * each transfer then takes ~20us, which is what spaces the three
-	 * commands far enough apart for the TDDI to accept the page restore.
-	 * The earlier "LP causes continuous flicker" observation came from
-	 * commands landing in the active scan (TRIG_CTRL bit12 was set); with
-	 * the schedule now inside VFP, LP no longer disturbs the video.
-	 */
-	msgs[0].flags = MIPI_DSI_MSG_USE_LPM;
 	msgs[0].tx_buf = page;
 	msgs[0].tx_len = 2;
 
@@ -130,7 +122,12 @@ static int nabu_sync_pen_fps(u32 fps)
 	msgs[2] = msgs[0];
 	msgs[2].tx_buf = restore;
 
-	/* Keep the page change, rate and restore in the same blanking interval. */
+	/*
+	 * Keep all three writes in one HS batch during video blanking.
+	 * A live LP update can complete on both links near VSYNC but still
+	 * leave the TDDI stalled after a 120 to 60 Hz switch.
+	 */
+	guard(mutex)(&pinfo->page_lock);
 	ret = msm_dsi_host_send_cmd_batch(dsi->host,
 					  pinfo->dsi[1] ? pinfo->dsi[1]->host : NULL,
 					  msgs, 3);
@@ -1531,10 +1528,10 @@ static void nabu_dimming_work(struct work_struct *work)
 						struct panel_info, dimming_work);
 	struct mipi_dsi_device *dsi = pinfo->dsi[0];
 	const u8 cmd[] = { MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x2c };
+	/* LP traffic around VSYNC can stall the TDDI scan at 120 Hz. */
 	const struct mipi_dsi_msg msg = {
 		.channel = dsi->channel,
 		.type = MIPI_DSI_DCS_SHORT_WRITE_PARAM,
-		.flags = MIPI_DSI_MSG_USE_LPM,
 		.tx_buf = cmd,
 		.tx_len = sizeof(cmd),
 	};
@@ -1552,9 +1549,14 @@ static void nabu_dimming_work(struct work_struct *work)
 		nabu_enable_dfps(pinfo);
 	}
 
-	/* Serialize with the pen page switch and send to both panel halves. */
+	/* A failed pen batch may have left either half on the vendor page. */
 	for (i = 0; i < 4; i++) {
-		ret = msm_dsi_host_send_cmd_batch(dsi->host, pinfo->dsi[1]->host, &msg, 1);
+		scoped_guard(mutex, &pinfo->page_lock) {
+			ret = -EAGAIN;
+			if (!pinfo->sync_failed)
+				ret = msm_dsi_host_send_cmd_batch(dsi->host, pinfo->dsi[1]->host,
+								  &msg, 1);
+		}
 		if (ret != -EAGAIN)
 			break;
 		msleep(20);
@@ -1848,6 +1850,7 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 
 	INIT_DELAYED_WORK(&pinfo->dimming_work, nabu_dimming_work);
 	mutex_init(&pinfo->lifecycle_lock);
+	mutex_init(&pinfo->page_lock);
 
 	pinfo->vddio = devm_regulator_get(dev, "vddio");
 	if (IS_ERR(pinfo->vddio))
