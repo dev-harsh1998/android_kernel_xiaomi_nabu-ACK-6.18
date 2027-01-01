@@ -48,8 +48,8 @@ struct nabu_panel {
 
 /* Synchronous calls from the Nabu panel, under its lifecycle lock. */
 enum nabu_touch_event {
-	NABU_TOUCH_QUIESCE = 3,	/* reserve a healthy controller before DCS */
-	NABU_TOUCH_ARM,		/* enter gesture mode after DSI shutdown */
+	NABU_TOUCH_QUIESCE = 3,	/* drain reports and request gesture mode before DCS */
+	NABU_TOUCH_ARM,		/* accept fresh gesture IRQs after DSI shutdown */
 	NABU_TOUCH_CHECK,	/* recheck before acting on queued revocation */
 	NABU_TOUCH_RESTORE,	/* drain before system PM restores an active panel */
 	NABU_TOUCH_DISARM,	/* barrier before shared reset */

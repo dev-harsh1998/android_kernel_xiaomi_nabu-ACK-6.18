@@ -125,6 +125,7 @@ struct nvt_ts_data {
 	u32 fast_read_addr;
 	/* Firmware reached REK on the event page; IRQs may still be masked. */
 	bool awake;
+	bool gesture_fw;
 	bool irq_enabled;
 	bool pm_irq_disabled;
 	bool first_report;
@@ -199,6 +200,7 @@ u8 nvt_point_checksum(const u8 *data);
 void nvt_gesture_init(struct nvt_ts_data *ts);
 void nvt_gesture_destroy(struct nvt_ts_data *ts);
 bool nvt_gesture_begin(struct nvt_ts_data *ts);
+bool nvt_gesture_enter(struct nvt_ts_data *ts);
 bool nvt_gesture_arm(struct nvt_ts_data *ts);
 bool nvt_gesture_valid(struct nvt_ts_data *ts);
 void nvt_gesture_disarm(struct nvt_ts_data *ts);

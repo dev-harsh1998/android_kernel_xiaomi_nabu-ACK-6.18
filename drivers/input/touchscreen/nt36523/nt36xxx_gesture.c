@@ -49,13 +49,19 @@ static bool nvt_requested(struct nvt_ts_data *ts)
 	       !READ_ONCE(ts->stopping);
 }
 
-static bool nvt_interval_current(struct nvt_ts_data *ts)
+static bool nvt_interval_current_locked(struct nvt_ts_data *ts)
 {
 	struct nvt_gesture *g = &ts->gesture;
 
 	lockdep_assert_held(&ts->lock);
-	guard(mutex)(&g->policy_lock);
+	lockdep_assert_held(&g->policy_lock);
 	return g->interval && g->generation == g->interval && nvt_requested(ts);
+}
+
+static bool nvt_interval_current(struct nvt_ts_data *ts)
+{
+	guard(mutex)(&ts->gesture.policy_lock);
+	return nvt_interval_current_locked(ts);
 }
 
 bool nvt_gesture_valid(struct nvt_ts_data *ts)
@@ -173,10 +179,10 @@ bool nvt_gesture_begin(struct nvt_ts_data *ts)
 	struct nvt_gesture *g = &ts->gesture;
 
 	lockdep_assert_held(&ts->lock);
-	if (!g->registered || !ts->awake || !ts->irq_enabled || ts->watchdog_count ||
-	    ts->read_errors || ts->lost_fingers || ts->lost_pen || ts->init_failed ||
-	    ts->pm_irq_disabled || g->irq_wake || READ_ONCE(ts->dev_pm_suspend) ||
-	    !nvt_bus_ready(ts))
+	if (!g->registered || !ts->gesture_fw || !ts->awake || !ts->irq_enabled ||
+	    ts->watchdog_count || ts->read_errors || ts->lost_fingers || ts->lost_pen ||
+	    ts->init_failed || ts->pm_irq_disabled || g->irq_wake ||
+	    READ_ONCE(ts->dev_pm_suspend) || !nvt_bus_ready(ts))
 		return false;
 	guard(mutex)(&g->policy_lock);
 	if (!nvt_requested(ts))
@@ -185,7 +191,7 @@ bool nvt_gesture_begin(struct nvt_ts_data *ts)
 	return true;
 }
 
-/* Only the two entry transfers and one bounded point read can use this path. */
+/* Only gesture entry, scan verification and gesture reports may use this path. */
 static int nvt_gesture_transfer(struct nvt_ts_data *ts, size_t len, bool read)
 {
 	if (!nvt_interval_current(ts) || !nvt_bus_ready(ts) ||
@@ -194,27 +200,73 @@ static int nvt_gesture_transfer(struct nvt_ts_data *ts, size_t len, bool read)
 	return nvt_transfer(ts, len, read, true);
 }
 
-static bool nvt_gesture_enter(struct nvt_ts_data *ts)
+static int nvt_gesture_page(struct nvt_ts_data *ts, u32 page)
 {
-	u32 page = ts->mmap->EVENT_BUF_ADDR;
-	int ret;
-
-	if (!nvt_lid_open())
-		return false;
 	ts->xbuf[0] = 0xff;
 	ts->xbuf[1] = page >> 15;
 	ts->xbuf[2] = page >> 7;
-	ret = nvt_gesture_transfer(ts, 3, false);
-	if (ret)
+	return nvt_gesture_transfer(ts, 3, false);
+}
+
+bool nvt_gesture_enter(struct nvt_ts_data *ts)
+{
+	int ret;
+
+	lockdep_assert_held(&ts->lock);
+	if (!ts->irq_enabled || ts->gesture.armed || !nvt_lid_open() ||
+	    nvt_gesture_page(ts, ts->mmap->EVENT_BUF_ADDR))
 		return false;
 	ts->xbuf[0] = SPI_WRITE_MASK(EVENT_MAP_HOST_CMD);
 	ts->xbuf[1] = 0x13;
 	ret = nvt_gesture_transfer(ts, 2, false);
 	if (ret)
 		return false;
-	/* Do not clear the IRQ latch until the entry delay has elapsed. */
-	usleep_range(20000, 21000);
+	/* Keep display timing active beyond the 20 ms command interval. */
+	usleep_range(25000, 26000);
 	return nvt_interval_current(ts) && !READ_ONCE(ts->dev_pm_suspend);
+}
+
+/*
+ * Firmware 35/01 clears 0x13 before waiting for display sleep in 02 08.
+ * It can feed its watchdog there indefinitely. Require two observations
+ * of 02 0a with a moving scan interrupt counter, allowing the intervening
+ * 02 09 phase of a normal scan. Never accept 02 09 by itself.
+ */
+#define NVT_SCAN_STATE		0x38d32
+#define NVT_SCAN_COUNT_OFFSET	(0x38d43 - NVT_SCAN_STATE)
+
+static bool nvt_gesture_scanning(struct nvt_ts_data *ts)
+{
+	const u8 *data = ts->rbuf + 1 + DUMMY_BYTES;
+	const size_t len = 1 + DUMMY_BYTES + NVT_SCAN_COUNT_OFFSET + 1;
+	int i, first = -1;
+	bool running = false;
+
+	lockdep_assert_held(&ts->lock);
+	if (nvt_gesture_page(ts, NVT_SCAN_STATE))
+		return false;
+	for (i = 0; i < 8; i++) {
+		/* Avoid sampling at a multiple of the roughly 10 ms scan period. */
+		if (i)
+			usleep_range(15000, 16000);
+		memset(ts->xbuf, 0, len);
+		ts->xbuf[0] = SPI_READ_MASK(NVT_SCAN_STATE);
+		if (nvt_gesture_transfer(ts, len, true))
+			return false;
+		if (data[0] == 2 && data[1] == 0x09)
+			continue;
+		if (data[0] != 2 || data[1] != 0x0a) {
+			first = -1;
+			continue;
+		}
+		if (first >= 0 && first != data[NVT_SCAN_COUNT_OFFSET]) {
+			running = true;
+			break;
+		}
+		first = data[NVT_SCAN_COUNT_OFFSET];
+	}
+	/* The next SPI transfer after admission can be a wake report. */
+	return !nvt_gesture_page(ts, ts->mmap->EVENT_BUF_ADDR) && running;
 }
 
 bool nvt_gesture_arm(struct nvt_ts_data *ts)
@@ -222,21 +274,27 @@ bool nvt_gesture_arm(struct nvt_ts_data *ts)
 	struct nvt_gesture *g = &ts->gesture;
 
 	/*
-	 * DRM serializes entry and arm. An already acknowledged interrupt can
-	 * still be active on another CPU after the hardware latch is cleared.
-	 * Keep the primary gate closed and let those handlers run to completion.
+	 * DRM has completed DCS sleep and stopped both hosts. Keep the primary
+	 * gate closed until all interrupts from the transition have drained,
+	 * including any already acknowledged on another CPU.
 	 */
 	scoped_guard(mutex, &ts->lock) {
 		if (!nvt_interval_current(ts) || !ts->irq_enabled || g->armed ||
-		    !nvt_gesture_enter(ts) ||
+		    READ_ONCE(ts->dev_pm_suspend) || !nvt_bus_ready(ts) ||
+		    atomic_read(&ts->panel_awake) || !nvt_gesture_scanning(ts) ||
 		    irq_set_irqchip_state(ts->client->irq, IRQCHIP_STATE_PENDING, false))
 			return false;
 	}
 	synchronize_irq(ts->client->irq);
 	guard(mutex)(&ts->lock);
-	if (!nvt_interval_current(ts) || !nvt_lid_open() || !nvt_bus_ready(ts) ||
+	if (!nvt_lid_open() || !nvt_bus_ready(ts) ||
 	    READ_ONCE(ts->dev_pm_suspend) || !ts->irq_enabled || g->armed ||
 	    atomic_read(&ts->panel_awake))
+		return false;
+
+	/* Serialize final admission with revocation, after the live lid read. */
+	guard(mutex)(&g->policy_lock);
+	if (!nvt_interval_current_locked(ts))
 		return false;
 
 	g->last_key = 0;

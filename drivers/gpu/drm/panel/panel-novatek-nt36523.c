@@ -1573,12 +1573,16 @@ static void nabu_dimming_work(struct work_struct *work)
 static void nabu_touch_notify(struct panel_info *pinfo, bool active)
 {
 	enum drm_notifier_data blank;
+	int i;
 
 	if (pinfo->desc != &nabu_csot_desc || pinfo->touch_active == active)
 		return;
 	pinfo->touch_active = active;
 	if (!active && !pinfo->shutting_down && !pinfo->vddio_fault &&
 	    !pinfo->pen_pending && !pinfo->sync_failed && msm_dsi_panel_powerdown()) {
+		/* Include any link error while touch enters gesture mode. */
+		for (i = 0; i < 2; i++)
+			pinfo->sleep_errors[i] = msm_dsi_host_error_seq(pinfo->dsi[i]->host);
 		pinfo->gesture_pending = nabu_drm_touch(NABU_TOUCH_QUIESCE);
 		return;
 	}
@@ -1610,13 +1614,14 @@ static int nt36523_enable(struct drm_panel *panel)
 /*
  * Ordinary synchronized DCS writes wait only on the trigger controller.
  * The batch path uses each host's own buffer and waits for both DMAs.
+ * Use HS while video is running. LP can complete on both links but leave
+ * the touch MCU waiting for the display to sleep indefinitely.
  */
 static int nabu_sleep_command(struct panel_info *pinfo, u8 cmd)
 {
 	struct mipi_dsi_msg msg = {
 		.channel = pinfo->dsi[0]->channel,
 		.type = MIPI_DSI_DCS_SHORT_WRITE,
-		.flags = MIPI_DSI_MSG_USE_LPM,
 		.tx_buf = &cmd,
 		.tx_len = 1,
 	};
@@ -1630,16 +1635,16 @@ static void nt36523_sleep(struct panel_info *pinfo)
 	int i, off, sleep;
 
 	if (pinfo->gesture_pending) {
-		for (i = 0; i < 2; i++)
-			pinfo->sleep_errors[i] = msm_dsi_host_error_seq(pinfo->dsi[i]->host);
 		off = nabu_sleep_command(pinfo, MIPI_DCS_SET_DISPLAY_OFF);
+		/* K82 display-off settling time, including at 60 Hz. */
+		usleep_range(32000, 33000);
 		sleep = nabu_sleep_command(pinfo, MIPI_DCS_ENTER_SLEEP_MODE);
 		if (off || sleep) {
 			dev_warn(pinfo->panel.dev, "dual DSI sleep failed: %d/%d\n", off, sleep);
 			nabu_disarm(pinfo);
 		}
-		/* Keep the full sleep interval before the late gesture command. */
-		usleep_range(70000, 71000);
+		/* Allow the touch side to start scanning before video stops. */
+		usleep_range(120000, 121000);
 		goto done;
 	}
 

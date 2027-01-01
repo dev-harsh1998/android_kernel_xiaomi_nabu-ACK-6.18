@@ -68,7 +68,7 @@ int nvt_transfer(struct nvt_ts_data *ts, size_t len, bool read, bool off_cmd)
 		};
 		struct spi_message message;
 
-		/* Off commands are single-shot sleep, gesture entry or report. */
+		/* Never retry an off-screen SPI transaction here. */
 		if (nvt_spi_blocked(ts, off_cmd))
 			return -ECANCELED;
 		if (READ_ONCE(ctlr->flags) & SPI_CONTROLLER_SUSPENDED)
@@ -194,6 +194,7 @@ static void nvt_invalidate(struct nvt_ts_data *ts, bool drain_edges)
 		nvt_release_pen(ts);
 	}
 	ts->awake = false;
+	ts->gesture_fw = false;
 }
 
 /*
@@ -691,7 +692,12 @@ static bool nvt_quiesce(struct nvt_ts_data *ts, bool powerdown, bool gesture)
 	cancel_delayed_work_sync(&ts->release_work);
 
 	mutex_lock(&ts->lock);
-	if (sleep && !gesture) {
+	if (gesture) {
+		/* The MCU needs display timing to accept the wake command. */
+		gesture = nvt_gesture_enter(ts);
+		if (!gesture)
+			nvt_gesture_disarm(ts);
+	} else if (sleep) {
 		/* While awake the controller is always on the event page. */
 		ts->xbuf[0] = SPI_WRITE_MASK(EVENT_MAP_HOST_CMD);
 		ts->xbuf[1] = 0x11;
@@ -991,8 +997,10 @@ static void nvt_ts_stop(struct spi_device *client)
 
 	if (!ts->event_wq)
 		return;
+	/* Serialize teardown with final gesture admission and key delivery. */
+	scoped_guard(mutex, &ts->gesture.policy_lock)
+		WRITE_ONCE(ts->stopping, true);
 	/* Keep the panel barrier registered until all existing SPI has drained. */
-	WRITE_ONCE(ts->stopping, true);
 	nvt_quiesce(ts, false, false);
 	nvt_gesture_destroy(ts);
 #if IS_REACHABLE(CONFIG_DRM)

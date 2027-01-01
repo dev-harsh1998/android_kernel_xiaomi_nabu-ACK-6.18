@@ -302,6 +302,8 @@ static int nvt_get_fw_info(struct nvt_ts_data *ts)
 	if (i == 4)
 		return -EBADMSG;
 
+	/* Only this controller image has a verified gesture scan layout. */
+	ts->gesture_fw = info[0] == 0x35 && info[13] == 0x01 && info[2] == 32 && info[3] == 50;
 	NVT_LOG("Firmware %02x type %02x, grid %u x %u\n",
 		info[0], info[13], info[2], info[3]);
 	return 0;
