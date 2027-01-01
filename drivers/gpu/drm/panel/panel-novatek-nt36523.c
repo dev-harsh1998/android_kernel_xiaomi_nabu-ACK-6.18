@@ -27,6 +27,13 @@
 #include "../msm/msm_kms.h"
 
 #define DSI_NUM_MIN 1
+#define NABU_DIM_ATTEMPTS 4
+
+enum nabu_dim_retry {
+	NABU_DIM_IDLE,
+	NABU_DIM_CAN_DEFER,
+	NABU_DIM_WAIT_SYNC,
+};
 
 struct panel_info {
 	struct drm_panel panel;
@@ -43,6 +50,7 @@ struct panel_info {
 	struct mutex lifecycle_lock;
 	/* Serialize live pen page changes and their result with dimming. */
 	struct mutex page_lock;
+	enum nabu_dim_retry dim_retry;
 	bool pen_pending;
 	bool sync_failed;
 	bool gesture_pending;
@@ -132,6 +140,12 @@ static int nabu_sync_pen_fps(u32 fps)
 					  pinfo->dsi[1] ? pinfo->dsi[1]->host : NULL,
 					  msgs, 3);
 	pinfo->sync_failed = ret != 0;
+	if (!ret && pinfo->dim_retry == NABU_DIM_WAIT_SYNC) {
+		/* Consume the retry before dropping page_lock or racing blank. */
+		pinfo->dim_retry = NABU_DIM_IDLE;
+		queue_delayed_work(system_freezable_wq, &pinfo->dimming_work,
+				   msecs_to_jiffies(20));
+	}
 
 	dev_dbg(&dsi->dev, "sync-pen %u Hz -> %d\n", fps, ret);
 
@@ -1550,8 +1564,14 @@ static void nabu_dimming_work(struct work_struct *work)
 	}
 
 	/* A failed pen batch may have left either half on the vendor page. */
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < NABU_DIM_ATTEMPTS; i++) {
 		scoped_guard(mutex, &pinfo->page_lock) {
+			if (pinfo->sync_failed && i == NABU_DIM_ATTEMPTS - 1 &&
+			    pinfo->dim_retry == NABU_DIM_CAN_DEFER) {
+				/* Only a successful pen batch can restore the page. */
+				pinfo->dim_retry = NABU_DIM_WAIT_SYNC;
+				return;
+			}
 			ret = -EAGAIN;
 			if (!pinfo->sync_failed)
 				ret = msm_dsi_host_send_cmd_batch(dsi->host, pinfo->dsi[1]->host,
@@ -1600,6 +1620,8 @@ static int nt36523_enable(struct drm_panel *panel)
 	if (pinfo->desc == &nabu_csot_desc) {
 		if (!panel->prepared || pinfo->shutting_down)
 			return -EIO;
+		/* One deferred pass per enable, before publishing the callback. */
+		pinfo->dim_retry = NABU_DIM_CAN_DEFER;
 		nabu_sync_panel = pinfo;
 		if (!pinfo->pen_pending)
 			nabu_enable_dfps(pinfo);
@@ -1666,11 +1688,22 @@ done:
 	pinfo->display_on = false;
 }
 
+static void nabu_stop_dim_retry(struct panel_info *pinfo)
+{
+	if (pinfo->desc != &nabu_csot_desc)
+		return;
+
+	/* Close the enqueue path before draining work without page_lock. */
+	guard(mutex)(&pinfo->page_lock);
+	pinfo->dim_retry = NABU_DIM_IDLE;
+}
+
 static int nt36523_disable(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
 
 	guard(mutex)(&pinfo->lifecycle_lock);
+	nabu_stop_dim_retry(pinfo);
 	cancel_delayed_work_sync(&pinfo->dimming_work);
 	nabu_disable_dfps(pinfo);
 	nabu_touch_notify(pinfo, false);
@@ -1684,6 +1717,7 @@ static int nt36523_unprepare(struct drm_panel *panel)
 	struct panel_info *pinfo = to_panel_info(panel);
 
 	guard(mutex)(&pinfo->lifecycle_lock);
+	nabu_stop_dim_retry(pinfo);
 	cancel_delayed_work_sync(&pinfo->dimming_work);
 	nabu_disable_dfps(pinfo);
 	nabu_touch_notify(pinfo, false);
@@ -1710,6 +1744,7 @@ static void nt36523_shutdown(struct mipi_dsi_device *dsi)
 
 	scoped_guard(mutex, &pinfo->lifecycle_lock) {
 		pinfo->shutting_down = pinfo->desc == &nabu_csot_desc;
+		nabu_stop_dim_retry(pinfo);
 		disable_delayed_work_sync(&pinfo->dimming_work);
 		nabu_disable_dfps(pinfo);
 		nabu_touch_notify(pinfo, false);
