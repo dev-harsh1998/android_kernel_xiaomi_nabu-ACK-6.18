@@ -13,6 +13,7 @@
 #include "dsi.h"
 #include "drm/drm_notifier.h"
 #include <linux/export.h>
+#include <linux/of.h>
 #include <linux/workqueue.h>
 
 #define DSI_CLOCK_MASTER	DSI_0
@@ -293,7 +294,9 @@ static DECLARE_WORK(dsi_blank_work, dsi_blank_work_fn);
 
 static void dsi_mgr_bridge_enable(struct drm_bridge *bridge)
 {
-	schedule_work(&dsi_blank_work);
+	/* Nabu's panel owns the touch reset and both notifications. */
+	if (!of_machine_is_compatible("xiaomi,nabu"))
+		schedule_work(&dsi_blank_work);
 }
 
 static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge)
@@ -364,9 +367,11 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge)
 
 	DBG("id=%d", id);
 
-	cancel_work_sync(&dsi_blank_work);
-	notifier_data = MI_DRM_BLANK_POWERDOWN;
-	mi_drm_notifier_call_chain(MI_DRM_EARLY_EVENT_BLANK, &notifier_data);
+	if (!of_machine_is_compatible("xiaomi,nabu")) {
+		cancel_work_sync(&dsi_blank_work);
+		notifier_data = MI_DRM_BLANK_POWERDOWN;
+		mi_drm_notifier_call_chain(MI_DRM_EARLY_EVENT_BLANK, &notifier_data);
+	}
 
 	/*
 	 * Do nothing with the host if it is slave-DSI in case of bonded DSI.

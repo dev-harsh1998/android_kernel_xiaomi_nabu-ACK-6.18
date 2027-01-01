@@ -9,6 +9,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/regulator/consumer.h>
@@ -20,6 +21,7 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
+#include <drm/drm_notifier.h>
 #include <drm/drm_panel.h>
 
 #include "../msm/msm_kms.h"
@@ -36,7 +38,12 @@ struct panel_info {
 	struct backlight_device *backlight;
 	struct regulator *vddio;
 	struct delayed_work dimming_work;
+	/* Serialize shutdown with panel power and touch notifications. */
+	struct mutex lifecycle_lock;
 	bool pen_pending;
+	bool touch_active;
+	bool display_on;
+	bool shutting_down;
 };
 
 struct panel_desc {
@@ -1393,6 +1400,10 @@ static int nt36523_prepare(struct drm_panel *panel)
 	struct panel_info *pinfo = to_panel_info(panel);
 	int ret;
 
+	guard(mutex)(&pinfo->lifecycle_lock);
+	if (pinfo->shutting_down)
+		return -ESHUTDOWN;
+
 	ret = regulator_enable(pinfo->vddio);
 	if (ret) {
 		dev_err(panel->dev, "failed to enable vddio regulator: %d\n", ret);
@@ -1412,6 +1423,8 @@ static int nt36523_prepare(struct drm_panel *panel)
 		return ret;
 	}
 
+	/* Nabu's init sequence already sent display-on on both links. */
+	pinfo->display_on = pinfo->desc == &nabu_csot_desc;
 	return 0;
 }
 
@@ -1467,31 +1480,46 @@ static void nabu_dimming_work(struct work_struct *work)
 		dev_warn(&dsi->dev, "failed to enable dimming: %d\n", ret);
 }
 
+/*
+ * prepare_prev_first makes DSI post_disable run AFTER panel reset. Notify
+ * here instead, while the touch MCU still has power and display timing.
+ * Activation only queues work; powerdown synchronously drains touch SPI.
+ */
+static void nabu_touch_notify(struct panel_info *pinfo, bool active)
+{
+	enum drm_notifier_data blank;
+
+	if (pinfo->desc != &nabu_csot_desc || pinfo->touch_active == active)
+		return;
+	pinfo->touch_active = active;
+	blank = active ? MI_DRM_BLANK_UNBLANK : MI_DRM_BLANK_POWERDOWN;
+	mi_drm_notifier_call_chain(active ? MI_DRM_EVENT_BLANK : MI_DRM_EARLY_EVENT_BLANK,
+				   &blank);
+}
+
 static int nt36523_enable(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
 
+	guard(mutex)(&pinfo->lifecycle_lock);
 	/* CSOT requires 120 ms after display-on before enabling BLDIM. */
 	if (pinfo->desc == &nabu_csot_desc) {
-		if (!panel->prepared)
+		if (!panel->prepared || pinfo->shutting_down)
 			return -EIO;
 		nabu_sync_panel = pinfo;
 		if (!pinfo->pen_pending)
 			nabu_enable_dfps(pinfo);
 		mod_delayed_work(system_freezable_wq, &pinfo->dimming_work,
 				 msecs_to_jiffies(120));
+		nabu_touch_notify(pinfo, true);
 	}
 
 	return 0;
 }
 
-static int nt36523_disable(struct drm_panel *panel)
+static void nt36523_sleep(struct panel_info *pinfo)
 {
-	struct panel_info *pinfo = to_panel_info(panel);
 	int i;
-
-	cancel_delayed_work_sync(&pinfo->dimming_work);
-	nabu_disable_dfps(pinfo);
 
 	for (i = 0; i < DSI_NUM_MIN + pinfo->desc->is_dual_dsi; i++) {
 		struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->dsi[i]};
@@ -1505,7 +1533,20 @@ static int nt36523_disable(struct drm_panel *panel)
 		mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	}
 
+	/* Also covers the controller's 50 ms sleep-to-reset interval. */
 	msleep(70);
+	pinfo->display_on = false;
+}
+
+static int nt36523_disable(struct drm_panel *panel)
+{
+	struct panel_info *pinfo = to_panel_info(panel);
+
+	guard(mutex)(&pinfo->lifecycle_lock);
+	nabu_touch_notify(pinfo, false);
+	cancel_delayed_work_sync(&pinfo->dimming_work);
+	nabu_disable_dfps(pinfo);
+	nt36523_sleep(pinfo);
 
 	return 0;
 }
@@ -1514,8 +1555,13 @@ static int nt36523_unprepare(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
 
+	guard(mutex)(&pinfo->lifecycle_lock);
+	nabu_touch_notify(pinfo, false);
 	cancel_delayed_work_sync(&pinfo->dimming_work);
 	nabu_disable_dfps(pinfo);
+	/* Shutdown between prepare and enable makes DRM skip disable. */
+	if (pinfo->display_on)
+		nt36523_sleep(pinfo);
 	gpiod_set_value_cansleep(pinfo->reset_gpio, 1);
 	regulator_disable(pinfo->vddio);
 
@@ -1526,6 +1572,9 @@ static void nt36523_shutdown(struct mipi_dsi_device *dsi)
 {
 	struct panel_info *pinfo = mipi_dsi_get_drvdata(dsi);
 
+	guard(mutex)(&pinfo->lifecycle_lock);
+	pinfo->shutting_down = pinfo->desc == &nabu_csot_desc;
+	nabu_touch_notify(pinfo, false);
 	disable_delayed_work_sync(&pinfo->dimming_work);
 	nabu_disable_dfps(pinfo);
 }
@@ -1655,6 +1704,7 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 		return PTR_ERR(pinfo);
 
 	INIT_DELAYED_WORK(&pinfo->dimming_work, nabu_dimming_work);
+	mutex_init(&pinfo->lifecycle_lock);
 
 	pinfo->vddio = devm_regulator_get(dev, "vddio");
 	if (IS_ERR(pinfo->vddio))
