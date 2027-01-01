@@ -22,6 +22,7 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
@@ -30,7 +31,6 @@
 
 #include "nt36xxx.h"
 
-#define POINT_DATA_LEN	65
 #define PEN_DATA_LEN	14
 #define FW_HISTORY_SIZE	128
 #define NVT_WDT_REPORTS	11
@@ -42,7 +42,7 @@
  * changes that reference. System sleep has a separate, nested reference.
  * Never wait for the IRQ thread under its mutex or from the thread itself.
  */
-static void nvt_irq_enable(struct nvt_ts_data *ts, bool enable)
+void nvt_irq_enable(struct nvt_ts_data *ts, bool enable)
 {
 	lockdep_assert_held(&ts->lock);
 	if (ts->irq_enabled == enable)
@@ -54,8 +54,9 @@ static void nvt_irq_enable(struct nvt_ts_data *ts, bool enable)
 		disable_irq_nosync(ts->client->irq);
 }
 
-static int nvt_transfer(struct nvt_ts_data *ts, size_t len, bool read, bool sleep_cmd)
+int nvt_transfer(struct nvt_ts_data *ts, size_t len, bool read, bool off_cmd)
 {
+	struct spi_controller *ctlr = ts->client->controller;
 	int i, ret;
 
 	lockdep_assert_held(&ts->lock);
@@ -67,17 +68,38 @@ static int nvt_transfer(struct nvt_ts_data *ts, size_t len, bool read, bool slee
 		};
 		struct spi_message message;
 
-		/* Only the final sleep command may run with the display gate shut. */
-		if (READ_ONCE(ts->dev_pm_suspend) || READ_ONCE(ts->stopping) ||
-		    (!sleep_cmd && atomic_read(&ts->panel_awake) != 1))
+		/* Off commands are single-shot sleep, gesture entry or report. */
+		if (nvt_spi_blocked(ts, off_cmd))
 			return -ECANCELED;
+		if (READ_ONCE(ctlr->flags) & SPI_CONTROLLER_SUSPENDED)
+			return -ESHUTDOWN;
 
+		/* A failed runtime get must not reach the noqueue idle put. */
+		if (ctlr->auto_runtime_pm) {
+			ret = pm_runtime_resume_and_get(ctlr->dev.parent);
+			if (ret < 0) {
+				if (off_cmd || (ret != -EBUSY && ret != -EAGAIN))
+					return ret;
+				usleep_range(1000, 2000);
+				continue;
+			}
+			/* A slow resume may have raced a display or PM transition. */
+			if (nvt_spi_blocked(ts, off_cmd)) {
+				pm_runtime_put_autosuspend(ctlr->dev.parent);
+				return -ECANCELED;
+			}
+		}
+
+		if (read)
+			memset(ts->rbuf, 0, len);
 		spi_message_init_with_transfers(&message, &xfer, 1);
 		ret = spi_sync(ts->client, &message);
+		if (ctlr->auto_runtime_pm)
+			pm_runtime_put_autosuspend(ctlr->dev.parent);
 		if (!ret && message.actual_length == len)
 			return 0;
 		/* A timeout already includes controller cancellation and abort. */
-		if (sleep_cmd || ret == -ESHUTDOWN || ret == -ETIMEDOUT)
+		if (off_cmd || ret == -ESHUTDOWN || ret == -ETIMEDOUT)
 			break;
 	}
 	NVT_ERR_RL("SPI %s failed at %02x (%zu bytes): %d\n",
@@ -152,9 +174,10 @@ static void nvt_release_fingers(struct nvt_ts_data *ts)
 	input_sync(ts->input_dev);
 }
 
-static void nvt_invalidate(struct nvt_ts_data *ts)
+static void nvt_invalidate(struct nvt_ts_data *ts, bool drain_edges)
 {
-	nvt_irq_enable(ts, false);
+	if (!drain_edges)
+		nvt_irq_enable(ts, false);
 	cancel_delayed_work(&ts->pen_work);
 	cancel_delayed_work(&ts->release_work);
 	ts->watchdog_count = 0;
@@ -177,16 +200,32 @@ static void nvt_invalidate(struct nvt_ts_data *ts)
  * Don't strand a held button on a lost up report, or break a stroke on
  * one bad sample. Any valid replacement supersedes this one-shot release.
  */
+static void nvt_schedule_release(struct nvt_ts_data *ts)
+{
+	unsigned long now = jiffies, next;
+
+	if (!ts->lost_fingers && !ts->lost_pen)
+		return;
+	next = ts->finger_release_at;
+	if (ts->lost_pen && (!ts->lost_fingers || time_before(ts->pen_release_at, next)))
+		next = ts->pen_release_at;
+	queue_delayed_work(ts->event_wq, &ts->release_work, time_after(next, now) ? next - now : 0);
+}
+
 static void nvt_report_lost(struct nvt_ts_data *ts)
 {
-	unsigned long delay = msecs_to_jiffies(NVT_RELEASE_MS);
+	unsigned long deadline = jiffies + msecs_to_jiffies(NVT_RELEASE_MS);
 
-	if (!ts->lost_fingers && !ts->lost_pen) {
-		ts->release_at = jiffies + delay;
-		mod_delayed_work(ts->event_wq, &ts->release_work, delay);
+	/* A pen identification packet can replace just the finger sample. */
+	if (!ts->lost_fingers) {
+		ts->finger_release_at = deadline;
+		ts->lost_fingers = true;
 	}
-	ts->lost_fingers = true;
-	ts->lost_pen = ts->pen_input_dev_enable;
+	if (ts->pen_input_dev_enable && !ts->lost_pen) {
+		ts->pen_release_at = deadline;
+		ts->lost_pen = true;
+	}
+	nvt_schedule_release(ts);
 }
 
 static void nvt_release_work(struct work_struct *work)
@@ -194,20 +233,21 @@ static void nvt_release_work(struct work_struct *work)
 	struct nvt_ts_data *ts = container_of(to_delayed_work(work),
 					      struct nvt_ts_data, release_work);
 
-	mutex_lock(&ts->lock);
-	if (time_after_eq(jiffies, ts->release_at) &&
-	    ts->awake && !nvt_should_abort_spi(ts)) {
-		if (ts->lost_fingers)
-			nvt_release_fingers(ts);
-		if (ts->lost_pen)
-			nvt_release_pen(ts);
+	guard(mutex)(&ts->lock);
+	if (!ts->awake || nvt_should_abort_spi(ts))
+		return;
+	if (ts->lost_fingers && time_after_eq(jiffies, ts->finger_release_at)) {
+		nvt_release_fingers(ts);
 		ts->lost_fingers = false;
+	}
+	if (ts->lost_pen && time_after_eq(jiffies, ts->pen_release_at)) {
+		nvt_release_pen(ts);
 		ts->lost_pen = false;
 	}
-	mutex_unlock(&ts->lock);
+	nvt_schedule_release(ts);
 }
 
-static u8 nvt_point_checksum(const u8 *data)
+u8 nvt_point_checksum(const u8 *data)
 {
 	u8 sum = 0;
 	int i;
@@ -318,11 +358,12 @@ static void nvt_report_pen(struct nvt_ts_data *ts, const u8 *data)
 	distance = get_unaligned_be16(data + 75);
 	input_report_abs(pen, ABS_X, min(x, input_abs_get_max(pen, ABS_X)));
 	input_report_abs(pen, ABS_Y, min(y, input_abs_get_max(pen, ABS_Y)));
-	input_report_abs(pen, ABS_PRESSURE, pressure);
+	/* The point checksum ends before the pen payload. Bound all axes. */
+	input_report_abs(pen, ABS_PRESSURE, min(pressure, PEN_PRESSURE_MAX));
 	input_report_key(pen, BTN_TOUCH, !!pressure);
-	input_report_abs(pen, ABS_TILT_X, (s8)data[73]);
-	input_report_abs(pen, ABS_TILT_Y, (s8)data[74]);
-	input_report_abs(pen, ABS_DISTANCE, distance);
+	input_report_abs(pen, ABS_TILT_X, clamp_t(int, (s8)data[73], PEN_TILT_MIN, PEN_TILT_MAX));
+	input_report_abs(pen, ABS_TILT_Y, clamp_t(int, (s8)data[74], PEN_TILT_MIN, PEN_TILT_MAX));
+	input_report_abs(pen, ABS_DISTANCE, min(distance, PEN_DISTANCE_MAX));
 	input_report_key(pen, BTN_TOOL_PEN, distance || pressure);
 	input_report_key(pen, BTN_STYLUS, data[77] & 1);
 	input_report_key(pen, BTN_STYLUS2, (data[77] >> 1) & 1);
@@ -333,7 +374,7 @@ static void nvt_recover(struct nvt_ts_data *ts, u8 reason)
 {
 	unsigned long now = jiffies, delay = 0;
 
-	nvt_invalidate(ts);
+	nvt_invalidate(ts, false);
 	ts->watchdog_reason = reason;
 	ts->trace_recovery = true;
 	/*
@@ -372,6 +413,25 @@ static bool nvt_watchdog_report(struct nvt_ts_data *ts, const u8 *data)
 	return true;
 }
 
+/*
+ * Drain normal edges through the entire entry sequence with reporting
+ * closed. Masking the line here would let the IRQ core resend a pre-blank
+ * edge as a gesture when the descriptor is enabled again.
+ */
+static irqreturn_t nvt_irq(int irq, void *data)
+{
+	struct nvt_ts_data *ts = data;
+
+	if (atomic_read(&ts->panel_awake) != 1) {
+		/* Pair with the release after draining pre-blank edges. */
+		if (!smp_load_acquire(&ts->gesture.armed))
+			return IRQ_HANDLED;
+		WRITE_ONCE(ts->gesture.irq_seen, true);
+		atomic64_set(&ts->gesture.irq_time, ktime_get_boottime());
+	}
+	return IRQ_WAKE_THREAD;
+}
+
 static irqreturn_t nvt_ts_work_func(int irq, void *data)
 {
 	struct nvt_ts_data *ts = data;
@@ -379,9 +439,11 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 	u8 checksum;
 	int ret;
 
-	if (nvt_should_abort_spi(ts))
-		return IRQ_HANDLED;
 	mutex_lock(&ts->lock);
+	if (ts->gesture.armed) {
+		nvt_gesture_irq(ts, atomic64_read(&ts->gesture.irq_time));
+		goto out;
+	}
 	if (!ts->awake || nvt_should_abort_spi(ts))
 		goto out;
 	if (ts->watchdog_count && time_after(jiffies, ts->watchdog_deadline))
@@ -523,8 +585,10 @@ static ssize_t pen_store(struct kobject *kobj, struct kobj_attribute *attr,
 		ts->pen_input_dev_enable = enable;
 		ts->pen_applied = false;
 		ts->pen_retries = 0;
-		if (!enable)
+		if (!enable) {
+			ts->lost_pen = false;
 			nvt_release_pen(ts);
+		}
 	}
 	if (!nvt_should_abort_spi(ts)) {
 		if (ts->awake)
@@ -606,18 +670,28 @@ out:
  * The caller closes its gate first. Drain all producers under the mutex
  * before cancelling their work. The IRQ thread never waits for this work.
  */
-static void nvt_quiesce(struct nvt_ts_data *ts, bool powerdown)
+static bool nvt_quiesce(struct nvt_ts_data *ts, bool powerdown, bool gesture)
 {
 	bool sleep;
 	int ret;
 
 	mutex_lock(&ts->lock);
+	nvt_gesture_disarm(ts);
 	sleep = powerdown && ts->awake;
-	nvt_invalidate(ts);
+	gesture = gesture && nvt_gesture_begin(ts);
+	nvt_invalidate(ts, gesture);
 	ts->watchdog_reason = 0;
 	ts->trace_recovery = false;
 	ts->recovery_backoff = 0;
-	if (sleep) {
+	mutex_unlock(&ts->lock);
+	synchronize_irq(ts->client->irq);
+	cancel_delayed_work_sync(&ts->gesture.report_work);
+	cancel_delayed_work_sync(&ts->resume_work);
+	cancel_delayed_work_sync(&ts->pen_work);
+	cancel_delayed_work_sync(&ts->release_work);
+
+	mutex_lock(&ts->lock);
+	if (sleep && !gesture) {
 		/* While awake the controller is always on the event page. */
 		ts->xbuf[0] = SPI_WRITE_MASK(EVENT_MAP_HOST_CMD);
 		ts->xbuf[1] = 0x11;
@@ -626,10 +700,7 @@ static void nvt_quiesce(struct nvt_ts_data *ts, bool powerdown)
 			NVT_ERR("Sleep command failed: %d\n", ret);
 	}
 	mutex_unlock(&ts->lock);
-	synchronize_irq(ts->client->irq);
-	cancel_delayed_work_sync(&ts->resume_work);
-	cancel_delayed_work_sync(&ts->pen_work);
-	cancel_delayed_work_sync(&ts->release_work);
+	return gesture;
 }
 
 #if IS_REACHABLE(CONFIG_DRM)
@@ -641,10 +712,37 @@ static int nvt_drm_notifier_callback(struct notifier_block *self,
 
 	if (!data)
 		return NOTIFY_DONE;
+	switch (event) {
+	case NABU_TOUCH_QUIESCE:
+		atomic_set(&ts->panel_awake, 0);
+		*(bool *)data = nvt_quiesce(ts, true, true);
+		return NOTIFY_OK;
+	case NABU_TOUCH_ARM:
+		*(bool *)data = nvt_gesture_arm(ts);
+		return NOTIFY_OK;
+	case NABU_TOUCH_CHECK:
+		mutex_lock(&ts->lock);
+		*(bool *)data = nvt_gesture_valid(ts);
+		mutex_unlock(&ts->lock);
+		return NOTIFY_OK;
+	case NABU_TOUCH_RESTORE:
+		nvt_gesture_restore(ts);
+		return NOTIFY_OK;
+	case NABU_TOUCH_DISARM:
+		/* A reader holding the bus must not deliver a key after this point. */
+		scoped_guard(mutex, &ts->gesture.policy_lock)
+			ts->gesture.generation++;
+		mutex_lock(&ts->lock);
+		nvt_gesture_disarm(ts);
+		mutex_unlock(&ts->lock);
+		synchronize_irq(ts->client->irq);
+		cancel_delayed_work_sync(&ts->gesture.report_work);
+		return NOTIFY_OK;
+	}
 	blank = *(enum drm_notifier_data *)data;
 	if (event == MI_DRM_EARLY_EVENT_BLANK && blank == MI_DRM_BLANK_POWERDOWN) {
 		atomic_set(&ts->panel_awake, 0);
-		nvt_quiesce(ts, true);
+		nvt_quiesce(ts, true, false);
 	} else if (event == MI_DRM_EVENT_BLANK && blank == MI_DRM_BLANK_UNBLANK) {
 		atomic_set(&ts->panel_awake, 1);
 		if (!nvt_should_abort_spi(ts))
@@ -658,12 +756,15 @@ static int nvt_pm_suspend(struct device *dev)
 {
 	struct nvt_ts_data *ts = dev_get_drvdata(dev);
 
+	WRITE_ONCE(ts->gesture.irq_seen, false);
 	WRITE_ONCE(ts->dev_pm_suspend, true);
+	if (nvt_gesture_suspend(ts))
+		return 0;
 	if (!ts->pm_irq_disabled) {
 		disable_irq(ts->client->irq);
 		ts->pm_irq_disabled = true;
 	}
-	nvt_quiesce(ts, false);
+	nvt_quiesce(ts, false, false);
 	return 0;
 }
 
@@ -675,7 +776,7 @@ static int nvt_pm_resume(struct device *dev)
 		enable_irq(ts->client->irq);
 		ts->pm_irq_disabled = false;
 	}
-	WRITE_ONCE(ts->dev_pm_suspend, false);
+	nvt_gesture_resume(ts);
 	return 0;
 }
 
@@ -763,6 +864,8 @@ static int nvt_init_input(struct nvt_ts_data *ts)
 	input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
 	input_set_abs_params(input, ABS_MT_POSITION_X, 0, ts->abs_x_max - 1, 0, 0);
 	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, ts->abs_y_max - 1, 0, 0);
+	if (of_machine_is_compatible("xiaomi,nabu"))
+		input_set_capability(input, EV_KEY, KEY_WAKEUP);
 	ret = nvt_register_input(ts, input);
 	if (ret)
 		return ret;
@@ -851,7 +954,7 @@ static int nvt_ts_probe(struct spi_device *client)
 	ret = nvt_init_input(ts);
 	if (ret)
 		return dev_err_probe(dev, ret, "Input setup failed\n");
-	ret = devm_request_threaded_irq(dev, client->irq, NULL, nvt_ts_work_func,
+	ret = devm_request_threaded_irq(dev, client->irq, nvt_irq, nvt_ts_work_func,
 					IRQF_TRIGGER_RISING | IRQF_ONESHOT | IRQF_NO_AUTOEN,
 					NVT_SPI_NAME, ts);
 	if (ret)
@@ -863,10 +966,12 @@ static int nvt_ts_probe(struct spi_device *client)
 	INIT_DELAYED_WORK(&ts->resume_work, nvt_resume_work);
 	INIT_DELAYED_WORK(&ts->pen_work, nvt_pen_work);
 	INIT_DELAYED_WORK(&ts->release_work, nvt_release_work);
+	nvt_gesture_init(ts);
 #if IS_REACHABLE(CONFIG_DRM)
 	ts->drm_notif.notifier_call = nvt_drm_notifier_callback;
 	ret = mi_drm_register_client_get_state(&ts->drm_notif, &blank);
 	if (ret) {
+		nvt_gesture_destroy(ts);
 		destroy_workqueue(ts->event_wq);
 		return dev_err_probe(dev, ret, "DRM notification setup failed\n");
 	}
@@ -888,7 +993,8 @@ static void nvt_ts_stop(struct spi_device *client)
 		return;
 	/* Keep the panel barrier registered until all existing SPI has drained. */
 	WRITE_ONCE(ts->stopping, true);
-	nvt_quiesce(ts, false);
+	nvt_quiesce(ts, false, false);
+	nvt_gesture_destroy(ts);
 #if IS_REACHABLE(CONFIG_DRM)
 	mi_drm_unregister_client(&ts->drm_notif);
 #endif

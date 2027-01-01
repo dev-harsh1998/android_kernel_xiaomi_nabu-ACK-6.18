@@ -61,6 +61,42 @@
 
 //---Firmware path---
 #define DEFAULT_BOOT_UPDATE_FIRMWARE_NAME "novatek/nt36523.bin"
+#define POINT_DATA_LEN	65
+
+struct nvt_gesture {
+	/* Leaf lock: policy updates and final key delivery never wait on SPI. */
+	struct mutex policy_lock;
+	struct notifier_block preference;
+	struct notifier_block lid;
+	bool registered;
+	bool requested;
+	bool wakeup_failed;
+	bool lid_open;
+	bool suspending;
+	u64 generation;
+
+	/* The primary handler timestamps the edge before waking the IRQ thread. */
+	atomic64_t irq_time;
+	bool irq_seen;
+	bool armed;
+
+	/* Protected by the controller mutex. */
+	struct work_struct policy_work;
+	struct delayed_work report_work;
+	u64 interval;
+	u64 pending;
+	ktime_t first_edge;
+	ktime_t edge_time;
+	ktime_t last_key;
+	ktime_t hold_until;
+	ktime_t replay_until;
+	ktime_t window;
+	ktime_t budget_start;
+	unsigned int edges;
+	unsigned int budget_used;
+	unsigned int errors;
+	bool irq_wake;
+};
 
 struct nvt_ts_data {
 	struct spi_device *client;
@@ -74,6 +110,7 @@ struct nvt_ts_data {
 	struct delayed_work resume_work;
 	struct delayed_work pen_work;
 	struct delayed_work release_work;
+	struct nvt_gesture gesture;
 #if IS_REACHABLE(CONFIG_DRM)
 	struct notifier_block drm_notif;
 #endif
@@ -103,7 +140,8 @@ struct nvt_ts_data {
 	u8 recovery_backoff;
 	unsigned long watchdog_deadline;
 	unsigned long next_recovery;
-	unsigned long release_at;
+	unsigned long finger_release_at;
+	unsigned long pen_release_at;
 	bool pen_support;
 	bool pen_input_dev_enable;
 	bool pen_applied;
@@ -138,10 +176,15 @@ typedef enum {
 #define NVT_TRANSFER_LEN (63 * 1024)
 #define NVT_READ_LEN (2 * 1024)
 
-static inline bool nvt_should_abort_spi(struct nvt_ts_data *ts_data)
+static inline bool nvt_spi_blocked(struct nvt_ts_data *ts, bool off_cmd)
 {
-	return atomic_read(&ts_data->panel_awake) != 1 ||
-	       READ_ONCE(ts_data->dev_pm_suspend) || READ_ONCE(ts_data->stopping);
+	return (!off_cmd && atomic_read(&ts->panel_awake) != 1) ||
+	       READ_ONCE(ts->dev_pm_suspend) || READ_ONCE(ts->stopping);
+}
+
+static inline bool nvt_should_abort_spi(struct nvt_ts_data *ts)
+{
+	return nvt_spi_blocked(ts, false);
 }
 
 int nvt_read(struct nvt_ts_data *ts, u8 offset, u8 *data, size_t len);
@@ -149,5 +192,19 @@ int nvt_write(struct nvt_ts_data *ts, u8 offset, const u8 *data, size_t len);
 int nvt_set_page(struct nvt_ts_data *ts, u32 addr);
 int nvt_load_image(struct nvt_ts_data *ts);
 int nvt_update_firmware(struct nvt_ts_data *ts, bool last_attempt);
+void nvt_irq_enable(struct nvt_ts_data *ts, bool enable);
+int nvt_transfer(struct nvt_ts_data *ts, size_t len, bool read, bool off_cmd);
+u8 nvt_point_checksum(const u8 *data);
+
+void nvt_gesture_init(struct nvt_ts_data *ts);
+void nvt_gesture_destroy(struct nvt_ts_data *ts);
+bool nvt_gesture_begin(struct nvt_ts_data *ts);
+bool nvt_gesture_arm(struct nvt_ts_data *ts);
+bool nvt_gesture_valid(struct nvt_ts_data *ts);
+void nvt_gesture_disarm(struct nvt_ts_data *ts);
+void nvt_gesture_irq(struct nvt_ts_data *ts, ktime_t edge);
+bool nvt_gesture_suspend(struct nvt_ts_data *ts);
+void nvt_gesture_resume(struct nvt_ts_data *ts);
+void nvt_gesture_restore(struct nvt_ts_data *ts);
 
 #endif /* _LINUX_NVT_TOUCH_H */
