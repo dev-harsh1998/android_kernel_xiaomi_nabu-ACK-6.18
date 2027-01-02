@@ -62,6 +62,7 @@
 #define SWRM_INTERRUPT_STATUS_EXT_CLK_STOP_WAKEUP		BIT(16)
 #define SWRM_INTERRUPT_STATUS_CMD_IGNORED_AND_EXEC_CONTINUED	BIT(19)
 #define SWRM_INTERRUPT_MAX					17
+#define SWRM_AHB_IRQ_MAX_PASSES					32
 #define SWRM_V1_3_INTERRUPT_MASK_ADDR				0x204
 #define SWRM_V1_3_INTERRUPT_CLEAR				0x208
 #define SWRM_V2_0_INTERRUPT_CLEAR				0x5008
@@ -533,7 +534,8 @@ static int qcom_swrm_get_alert_slave_dev_num(struct qcom_swrm_ctrl *ctrl)
 	u32 val, status;
 	int dev_num;
 
-	ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &val);
+	if (ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &val) != SDW_CMD_OK)
+		return -EIO;
 
 	for (dev_num = 1; dev_num <= SDW_MAX_DEVICES; dev_num++) {
 		status = (val >> (dev_num * SWRM_MCP_SLV_STATUS_SZ));
@@ -547,12 +549,13 @@ static int qcom_swrm_get_alert_slave_dev_num(struct qcom_swrm_ctrl *ctrl)
 	return -EINVAL;
 }
 
-static void qcom_swrm_get_device_status(struct qcom_swrm_ctrl *ctrl)
+static int qcom_swrm_get_device_status(struct qcom_swrm_ctrl *ctrl)
 {
 	u32 val;
 	int i;
 
-	ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &val);
+	if (ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &val) != SDW_CMD_OK)
+		return -EIO;
 	ctrl->slave_status = val;
 
 	for (i = 1; i <= SDW_MAX_DEVICES; i++) {
@@ -562,15 +565,18 @@ static void qcom_swrm_get_device_status(struct qcom_swrm_ctrl *ctrl)
 		s &= SWRM_MCP_SLV_STATUS_MASK;
 		ctrl->status[i] = s;
 	}
+
+	return 0;
 }
 
-static void qcom_swrm_set_slave_dev_num(struct sdw_bus *bus,
-					struct sdw_slave *slave, int devnum)
+static int qcom_swrm_set_slave_dev_num(struct sdw_bus *bus,
+				       struct sdw_slave *slave, int devnum)
 {
 	struct qcom_swrm_ctrl *ctrl = to_qcom_sdw(bus);
 	u32 status;
 
-	ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &status);
+	if (ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &status) != SDW_CMD_OK)
+		return -EIO;
 	status = (status >> (devnum * SWRM_MCP_SLV_STATUS_SZ));
 	status &= SWRM_MCP_SLV_STATUS_MASK;
 
@@ -581,6 +587,8 @@ static void qcom_swrm_set_slave_dev_num(struct sdw_bus *bus,
 		set_bit(devnum, bus->assigned);
 		mutex_unlock(&bus->bus_lock);
 	}
+
+	return 0;
 }
 
 static int qcom_swrm_enumerate(struct sdw_bus *bus)
@@ -600,10 +608,12 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
 			continue;
 
 		/*SCP_Devid5 - Devid 4*/
-		ctrl->reg_read(ctrl, SWRM_ENUMERATOR_SLAVE_DEV_ID_1(i), &val1);
+		if (ctrl->reg_read(ctrl, SWRM_ENUMERATOR_SLAVE_DEV_ID_1(i), &val1) != SDW_CMD_OK)
+			return -EIO;
 
 		/*SCP_Devid3 - DevId 2 Devid 1 Devid 0*/
-		ctrl->reg_read(ctrl, SWRM_ENUMERATOR_SLAVE_DEV_ID_2(i), &val2);
+		if (ctrl->reg_read(ctrl, SWRM_ENUMERATOR_SLAVE_DEV_ID_2(i), &val2) != SDW_CMD_OK)
+			return -EIO;
 
 		if (!val1 && !val2)
 			break;
@@ -618,7 +628,8 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
 		/* Now compare with entries */
 		list_for_each_entry_safe(slave, _s, &bus->slaves, node) {
 			if (sdw_compare_devid(slave, id) == 0) {
-				qcom_swrm_set_slave_dev_num(bus, slave, i);
+				if (qcom_swrm_set_slave_dev_num(bus, slave, i))
+					return -EIO;
 				if (slave->prop.clk_stop_mode1)
 					ctrl->clock_stop_not_supported = true;
 
@@ -628,7 +639,8 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
 		}
 
 		if (!found) {
-			qcom_swrm_set_slave_dev_num(bus, NULL, i);
+			if (qcom_swrm_set_slave_dev_num(bus, NULL, i))
+				return -EIO;
 			sdw_slave_add(bus, &id, NULL);
 		}
 	}
@@ -666,16 +678,31 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_id;
 	u32 value, intr_sts, intr_sts_masked, slave_status;
+	unsigned int passes = 0;
 	u32 i;
 	int devnum;
 	int ret = IRQ_HANDLED;
-	clk_prepare_enable(ctrl->hclk);
 
-	ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
-		       &intr_sts);
-	intr_sts_masked = intr_sts & ctrl->intr_mask;
+	if (clk_prepare_enable(ctrl->hclk))
+		return IRQ_NONE;
 
-	do {
+	for (;;) {
+		if (ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
+				   &intr_sts) != SDW_CMD_OK)
+			goto io_error;
+
+		intr_sts_masked = intr_sts & ctrl->intr_mask;
+		if (passes && !intr_sts_masked)
+			break;
+
+		/* The SLIMbus parent must be able to drain its nested IRQ. */
+		if (ctrl->regmap && passes >= SWRM_AHB_IRQ_MAX_PASSES) {
+			dev_err_ratelimited(ctrl->dev, "SWR IRQ still pending: %#x\n",
+					    intr_sts_masked);
+			break;
+		}
+		passes++;
+
 		for (i = 0; i < SWRM_INTERRUPT_MAX; i++) {
 			value = intr_sts_masked & BIT(i);
 			if (!value)
@@ -686,7 +713,7 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 				devnum = qcom_swrm_get_alert_slave_dev_num(ctrl);
 				if (devnum < 0) {
 					dev_err_ratelimited(ctrl->dev,
-					    "no slave alert found.spurious interrupt\n");
+							    "no slave alert found: %d\n", devnum);
 				} else {
 					sdw_handle_slave_status(&ctrl->bus, ctrl->status);
 				}
@@ -695,13 +722,24 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 			case SWRM_INTERRUPT_STATUS_NEW_SLAVE_ATTACHED:
 			case SWRM_INTERRUPT_STATUS_CHANGE_ENUM_SLAVE_STATUS:
 				dev_dbg_ratelimited(ctrl->dev, "SWR new slave attached\n");
-				ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &slave_status);
+				if (ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS,
+						   &slave_status) != SDW_CMD_OK) {
+					dev_err_ratelimited(ctrl->dev, "SWR slave status read failed\n");
+					break;
+				}
 				if (ctrl->slave_status == slave_status) {
 					dev_dbg(ctrl->dev, "Slave status not changed %x\n",
 						slave_status);
 				} else {
-					qcom_swrm_get_device_status(ctrl);
-					qcom_swrm_enumerate(&ctrl->bus);
+					u32 prev_status = ctrl->slave_status;
+
+					if (qcom_swrm_get_device_status(ctrl) ||
+					    qcom_swrm_enumerate(&ctrl->bus)) {
+						ctrl->slave_status = prev_status;
+						dev_err_ratelimited(ctrl->dev,
+								    "SWR enumeration failed\n");
+						break;
+					}
 					sdw_handle_slave_status(&ctrl->bus, ctrl->status);
 				}
 				break;
@@ -795,15 +833,18 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 				break;
 			}
 		}
-		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CLEAR],
-				intr_sts);
-		ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
-			       &intr_sts);
-		intr_sts_masked = intr_sts & ctrl->intr_mask;
-	} while (intr_sts_masked);
+		if (ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CLEAR],
+				    intr_sts) != SDW_CMD_OK)
+			goto io_error;
+	}
 
 	clk_disable_unprepare(ctrl->hclk);
 	return ret;
+
+io_error:
+	dev_err_ratelimited(ctrl->dev, "SWR IRQ register access failed\n");
+	clk_disable_unprepare(ctrl->hclk);
+	return passes ? ret : IRQ_NONE;
 }
 
 static bool swrm_wait_for_frame_gen_enabled(struct qcom_swrm_ctrl *ctrl)
@@ -1679,8 +1720,8 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 		/* wait for hw enumeration to complete */
 		wait_for_completion_timeout(&ctrl->enumeration,
 					    msecs_to_jiffies(TIMEOUT_MS));
-		qcom_swrm_get_device_status(ctrl);
-		sdw_handle_slave_status(&ctrl->bus, ctrl->status);
+		if (!qcom_swrm_get_device_status(ctrl))
+			sdw_handle_slave_status(&ctrl->bus, ctrl->status);
 	} else {
 		reset_control_reset(ctrl->audio_cgcr);
 
