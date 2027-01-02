@@ -67,10 +67,20 @@ static int iris_init_power_domains(struct iris_core *core)
 	if (ret < 0)
 		return ret;
 
-	if (core->iris_platform_data->legacy_vpu5)
-		iris_opp_pd_data.pd_flags |= PD_FLAG_DEV_LINK_ON;
+	if (core->iris_platform_data->legacy_vpu5) {
+		static const char * const old_pd[] = { "cx" };
+		struct device_node *np = core->dev->of_node;
 
-	ret =  devm_pm_domain_attach_list(core->dev, &iris_opp_pd_data, &core->opp_pmdomain_tbl);
+		/* pc_work powers down the VPU while the core stays runtime active. */
+		iris_opp_pd_data.pd_flags |= PD_FLAG_NO_DEV_LINK;
+		if (of_property_match_string(np, "power-domain-names", "cx") == 3 &&
+		    of_property_match_string(np, "power-domain-names", "mmcx") < 0) {
+			dev_warn(core->dev, "legacy CX supply; update DT for MMCX voting\n");
+			iris_opp_pd_data.pd_names = old_pd;
+		}
+	}
+
+	ret = devm_pm_domain_attach_list(core->dev, &iris_opp_pd_data, &core->opp_pmdomain_tbl);
 	/* backwards compatibility for incomplete ABI SM8250 */
 	if (ret == -ENODEV &&
 	    of_device_is_compatible(core->dev->of_node, "qcom,sm8250-venus")) {
@@ -80,6 +90,8 @@ static int iris_init_power_domains(struct iris_core *core)
 	}
 	if (ret < 0)
 		return ret;
+	if (core->iris_platform_data->legacy_vpu5 && ret != 1)
+		return -ENODEV;
 
 	ret = devm_pm_opp_set_config(core->dev, &iris_opp_clk_data);
 	if (ret)

@@ -299,7 +299,9 @@ void iris_vpu_power_off(struct iris_core *core)
 		core->syscache_set = false;
 	}
 
-	iris_opp_set_rate(core->dev, 0);
+	/* VPU5 releases its supply after the last controller clock. */
+	if (!core->iris_platform_data->legacy_vpu5)
+		iris_opp_set_rate(core->dev, 0);
 	core->iris_platform_data->vpu_ops->power_off_hw(core);
 	core->iris_platform_data->vpu_ops->power_off_controller(core);
 	iris_unset_icc_bw(core);
@@ -584,7 +586,6 @@ u64 iris_vpu3x_vpu4x_calculate_frequency(struct iris_inst *inst, size_t data_siz
 
 int iris_vpu_power_on(struct iris_core *core)
 {
-	bool defer_vcodec_power = core->iris_platform_data->defer_vcodec_power;
 	const struct vpu_ops *vpu_ops = core->iris_platform_data->vpu_ops;
 	u32 freq;
 	int ret;
@@ -604,23 +605,13 @@ int iris_vpu_power_on(struct iris_core *core)
 	if (ret)
 		goto err_unvote_icc;
 
-	if (!defer_vcodec_power) {
-		ret = vpu_ops->power_on_hw(core);
-		if (ret)
-			goto err_power_off_ctrl;
-	}
+	ret = vpu_ops->power_on_hw(core);
+	if (ret)
+		goto err_power_off_ctrl;
 
-	freq = core->power.clk_freq ? core->power.clk_freq :
-				      (u32)ULONG_MAX;
-
-	ret = iris_opp_set_rate(core->dev, freq);
-	if (ret && defer_vcodec_power)
-		goto err_clear_opp;
-
-	if (defer_vcodec_power) {
-		ret = vpu_ops->power_on_hw(core);
-		if (ret)
-			goto err_clear_opp;
+	if (!core->iris_platform_data->legacy_vpu5) {
+		freq = core->power.clk_freq ?: U32_MAX;
+		iris_opp_set_rate(core->dev, freq);
 	}
 
 	vpu_ops->set_preset_registers(core);
@@ -632,15 +623,13 @@ int iris_vpu_power_on(struct iris_core *core)
 
 	return 0;
 
-err_clear_opp:
-	iris_opp_set_rate(core->dev, 0);
 err_power_off_ctrl:
 	vpu_ops->power_off_controller(core);
 err_unvote_icc:
 	iris_unset_icc_bw(core);
 	core->vpu_powered = false;
 	WRITE_ONCE(core->hw_powered, false);
-	dev_err(core->dev, "power on failed\n");
+	dev_err(core->dev, "power on failed: %d\n", ret);
 
 	return ret;
 }

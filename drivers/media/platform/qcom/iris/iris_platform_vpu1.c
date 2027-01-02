@@ -45,7 +45,7 @@ static const char * const iris_pmdomain_table_vpu1[] = {
 	"venus", "vcodec0", "vcodec1"
 };
 
-static const char * const sm8150_opp_pd_table[] = { "cx" };
+static const char * const sm8150_opp_pd_table[] = { "mmcx" };
 
 static const struct platform_clk_data sm8150_clk_table[] = {
 	{ IRIS_AXI_CLK,       "iface"        },
@@ -106,7 +106,6 @@ const struct iris_platform_data sm8150_data = {
 	.num_vpp_pipe = 2,
 	.no_aon = true,
 	.no_rpmh = true,
-	.defer_vcodec_power = true,
 	.legacy_vpu5 = true,
 	.wd_intr_mask = WRAPPER_INTR_STATUS_A2HWD_BMSK_VPU1,
 	.icc_ib_multiplier = 1,

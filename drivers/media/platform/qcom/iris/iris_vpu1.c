@@ -6,6 +6,7 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
+#include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/sizes.h>
@@ -213,17 +214,63 @@ static struct device *iris_vpu1_aux_pd(struct iris_core *core)
 	return NULL;
 }
 
+static void iris_vpu1_release_supply(struct iris_core *core)
+{
+	struct device *supply = core->opp_pmdomain_tbl->pd_devs[0];
+	int ret;
+
+	ret = dev_pm_opp_set_opp(core->dev, NULL);
+	if (ret)
+		dev_warn_ratelimited(core->dev, "failed to clear OPP: %d\n", ret);
+
+	/* Before the first successful OPP, disabling the table is a no-op. */
+	ret = dev_pm_genpd_set_performance_state(supply, 0);
+	if (ret)
+		dev_warn_ratelimited(core->dev, "failed to clear supply vote: %d\n", ret);
+
+	ret = pm_runtime_put_sync(supply);
+	if (ret < 0)
+		dev_warn_ratelimited(core->dev, "failed to suspend supply: %d\n", ret);
+}
+
 static int iris_vpu1_power_on_controller(struct iris_core *core)
 {
 	struct device *pd_dev =
 		core->pmdomain_tbl->pd_devs[IRIS_CTRL_POWER_DOMAIN];
+	struct device *supply = core->opp_pmdomain_tbl->pd_devs[0];
 	u32 rst_tbl_size = core->iris_platform_data->clk_rst_tbl_size;
+	struct dev_pm_opp *opp __free(put_opp) = NULL;
+	unsigned long freq = ULONG_MAX;
+	unsigned int level;
 	u32 i;
 	int ret;
 
-	ret = pm_runtime_resume_and_get(pd_dev);
+	opp = dev_pm_opp_find_freq_floor(core->dev, &freq);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+
+	level = dev_pm_opp_get_required_pstate(opp, 0);
+	if (!level || level == U32_MAX) {
+		dev_err_ratelimited(core->dev, "invalid supply level for %lu Hz\n", freq);
+		return -EINVAL;
+	}
+
+	/*
+	 * The shared RCG restores its parked rate on the first clock enable.
+	 * Raise the active supply first. The required OPP uses this same
+	 * genpd vote once the controller is ready for clock programming.
+	 */
+	ret = pm_runtime_resume_and_get(supply);
 	if (ret < 0)
 		return ret;
+
+	ret = dev_pm_genpd_set_performance_state(supply, level);
+	if (ret)
+		goto err_release_supply;
+
+	ret = pm_runtime_resume_and_get(pd_dev);
+	if (ret < 0)
+		goto err_release_supply;
 
 	for (i = 0; i < rst_tbl_size; i++) {
 		ret = reset_control_assert(core->resets[i].rstc);
@@ -249,14 +296,22 @@ static int iris_vpu1_power_on_controller(struct iris_core *core)
 	if (ret)
 		goto err_disable_axi;
 
+	ret = dev_pm_opp_set_opp(core->dev, opp);
+	if (ret)
+		goto err_disable_ctrl;
+
 	return 0;
 
+err_disable_ctrl:
+	iris_disable_unprepare_clock(core, IRIS_CTRL_CLK);
 err_disable_axi:
 	iris_disable_unprepare_clock(core, IRIS_AXI_CLK);
 err_disable_bus:
 	iris_disable_unprepare_clock(core, IRIS_BUS_CLK);
 err_put_pd:
 	pm_runtime_put_sync(pd_dev);
+err_release_supply:
+	iris_vpu1_release_supply(core);
 
 	return ret;
 }
@@ -270,6 +325,7 @@ static int iris_vpu1_power_off_controller(struct iris_core *core)
 	iris_disable_unprepare_clock(core, IRIS_AXI_CLK);
 	iris_disable_unprepare_clock(core, IRIS_BUS_CLK);
 	pm_runtime_put_sync(pd_dev);
+	iris_vpu1_release_supply(core);
 
 	return 0;
 }

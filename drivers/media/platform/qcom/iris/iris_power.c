@@ -100,6 +100,11 @@ static int iris_set_clocks(struct iris_inst *inst)
 		goto exit;
 	}
 
+	if (core->iris_platform_data->legacy_vpu5 && !core->vpu_powered) {
+		ret = -EAGAIN;
+		goto exit;
+	}
+
 	list_for_each_entry(instance, &core->instances, list) {
 		if (!instance->max_input_data_size)
 			continue;
@@ -107,7 +112,15 @@ static int iris_set_clocks(struct iris_inst *inst)
 		freq += instance->power.min_freq;
 	}
 
-	core->power.clk_freq = freq;
+	/* A zero OPP releases the supply. Only controller teardown may do that. */
+	if (core->iris_platform_data->legacy_vpu5 && !freq) {
+		ret = 0;
+		goto exit;
+	}
+
+	/* Only runtime-PM platforms restore the requested rate on resume. */
+	if (!core->iris_platform_data->legacy_vpu5)
+		core->power.clk_freq = freq;
 	ret = iris_opp_set_rate(core->dev, freq);
 
 exit:
