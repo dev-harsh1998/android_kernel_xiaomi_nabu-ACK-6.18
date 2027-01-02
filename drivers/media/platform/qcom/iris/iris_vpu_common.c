@@ -598,7 +598,7 @@ int iris_vpu_power_on(struct iris_core *core)
 
 	ret = iris_set_icc_bw(core, INT_MAX);
 	if (ret)
-		goto err;
+		goto err_unvote_icc;
 
 	ret = vpu_ops->power_on_controller(core);
 	if (ret)
@@ -638,7 +638,6 @@ err_power_off_ctrl:
 	vpu_ops->power_off_controller(core);
 err_unvote_icc:
 	iris_unset_icc_bw(core);
-err:
 	core->vpu_powered = false;
 	WRITE_ONCE(core->hw_powered, false);
 	dev_err(core->dev, "power on failed\n");

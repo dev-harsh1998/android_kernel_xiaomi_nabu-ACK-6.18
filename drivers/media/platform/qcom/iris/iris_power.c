@@ -52,6 +52,12 @@ static int iris_set_interconnects(struct iris_inst *inst)
 		goto exit;
 	}
 
+	/* Runtime PM stays active across VPU5 idle shutdown and recovery. */
+	if (core->iris_platform_data->legacy_vpu5 && !core->vpu_powered) {
+		ret = -EAGAIN;
+		goto exit;
+	}
+
 	list_for_each_entry(instance, &core->instances, list) {
 		if (!instance->max_input_data_size)
 			continue;

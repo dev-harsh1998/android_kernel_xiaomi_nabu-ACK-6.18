@@ -21,7 +21,7 @@ int iris_set_icc_bw(struct iris_core *core, unsigned long icc_bw)
 	u32 icc_ib_multiplier = core->iris_platform_data->icc_ib_multiplier;
 	unsigned long bw_kbps = 0, bw_prev = 0;
 	const struct icc_info *icc_tbl;
-	int ret = 0, i;
+	int ret, i;
 
 	icc_tbl = core->iris_platform_data->icc_tbl;
 
@@ -34,31 +34,40 @@ int iris_set_icc_bw(struct iris_core *core, unsigned long icc_bw)
 					  icc_tbl[i].bw_min_kbps, icc_tbl[i].bw_max_kbps);
 
 			if (abs(bw_kbps - bw_prev) < BW_THRESHOLD && bw_prev)
-				return ret;
+				return 0;
 
 			core->icc_tbl[i].avg_bw = bw_kbps;
 			core->icc_tbl[i].peak_bw = bw_kbps * icc_ib_multiplier;
 
-			core->power.icc_bw = bw_kbps;
 			break;
 		}
 	}
 
-	return icc_bulk_set_bw(core->icc_count, core->icc_tbl);
+	ret = icc_bulk_set_bw(core->icc_count, core->icc_tbl);
+	/* A failed submission must not suppress the next identical vote. */
+	core->power.icc_bw = ret ? 0 : bw_kbps;
+
+	return ret;
 }
 
-int iris_unset_icc_bw(struct iris_core *core)
+void iris_unset_icc_bw(struct iris_core *core)
 {
+	int ret;
 	u32 i;
 
 	core->power.icc_bw = 0;
 
+	/*
+	 * Keep the active requests initialized at probe, in particular the
+	 * fixed cpu-cfg floor. Only video-mem is recalculated on power-on.
+	 * Release every path even if an earlier one failed.
+	 */
 	for (i = 0; i < core->icc_count; i++) {
-		core->icc_tbl[i].avg_bw = 0;
-		core->icc_tbl[i].peak_bw = 0;
+		ret = icc_set_bw(core->icc_tbl[i].path, 0, 0);
+		if (ret)
+			dev_warn_ratelimited(core->dev, "failed to release %s: %d\n",
+					     core->icc_tbl[i].name, ret);
 	}
-
-	return icc_bulk_set_bw(core->icc_count, core->icc_tbl);
 }
 
 int iris_opp_set_rate(struct device *dev, unsigned long freq)
