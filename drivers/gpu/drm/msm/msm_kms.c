@@ -248,8 +248,6 @@ void msm_drm_kms_unregister(struct device *dev)
 	guard(mutex)(&msm_pm_lock);
 	priv->kms->pm_ready = false;
 	WRITE_ONCE(priv->kms->shutting_down, true);
-	if (IS_ENABLED(CONFIG_DRM_MSM_DSI))
-		msm_dsi_manager_dfps_sysfs(ddev, false);
 	msm_kms_power_down(ddev);
 }
 
@@ -439,8 +437,6 @@ void msm_drm_kms_post_init(struct device *dev)
 
 	drm_kms_helper_poll_init(ddev);
 	drm_client_setup(ddev, NULL);
-	if (IS_ENABLED(CONFIG_DRM_MSM_DSI))
-		msm_dsi_manager_dfps_sysfs(ddev, true);
 	scoped_guard(mutex, &msm_pm_lock) {
 		priv->kms->suspended = false;
 		priv->kms->pm_ready = true;

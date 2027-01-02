@@ -4,8 +4,6 @@
  * Author: Rob Clark <robdclark@gmail.com>
  */
 
-#include <linux/delay.h>
-
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_notifier.h>
 #include <drm/drm_vblank.h>
@@ -200,16 +198,13 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
 	int i, ret = 0;
 
 	/*
-	 * FIXME: stop setting allow_modeset and move this check to the DPU
-	 * driver.
+	 * Adding or removing a CTM changes the DSPP reservation. Let DRM
+	 * enforce the caller's modeset permission for the entire commit.
 	 */
 	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state,
 				      new_crtc_state, i) {
-		if ((old_crtc_state->ctm && !new_crtc_state->ctm) ||
-		    (!old_crtc_state->ctm && new_crtc_state->ctm)) {
+		if (!!old_crtc_state->ctm != !!new_crtc_state->ctm)
 			new_crtc_state->mode_changed = true;
-			state->allow_modeset = true;
-		}
 	}
 
 	if (kms && kms->funcs && kms->funcs->check_mode_changed)
@@ -247,14 +242,9 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 	struct drm_crtc *async_crtc = NULL;
-	struct drm_crtc_state *old, *new;
-	struct drm_crtc *crtc;
 	unsigned crtc_mask = get_crtc_mask(state);
 	bool async = can_do_async(state, &async_crtc);
 	bool powerdown;
-	u32 applied_dfps_fps = 0;
-	int pen_status = 0;
-	int i, ret;
 
 	trace_msm_atomic_commit_tail_start(async, crtc_mask);
 
@@ -295,22 +285,6 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 		dsi_powerdown_kms = NULL;
 	}
 	drm_atomic_helper_commit_planes(dev, state, 0);
-
-	/* Only this commit can consume its own validated porch change. */
-	for_each_oldnew_crtc_in_state(state, crtc, old, new, i) {
-		if (!IS_ENABLED(CONFIG_DRM_MSM_DSI) || old->mode.vtotal == new->mode.vtotal ||
-		    drm_atomic_crtc_needs_modeset(new) ||
-		    !msm_dsi_manager_dfps_can_switch(old, new))
-			continue;
-
-		async = false;
-		ret = msm_dsi_manager_dfps_commit_apply(&new->adjusted_mode);
-		if (ret) {
-			drm_err(dev, "failed to switch DSI timing: %d\n", ret);
-			continue;
-		}
-		applied_dfps_fps = drm_mode_vrefresh(&new->adjusted_mode);
-	}
 
 	drm_atomic_helper_commit_modeset_enables(dev, state);
 
@@ -371,14 +345,6 @@ fallback:
 	unlock_crtcs(kms, crtc_mask);
 
 	/*
-	 * Vendor ordering: kickoff -> touch pen -> (later) TIMING_DB_MODE=0.
-	 * The DDIC must learn the new rate while the old timings are still
-	 * running, otherwise it handles the first fast frame with the old
-	 * internal state and repeats it.
-	 */
-	if (IS_ENABLED(CONFIG_DRM_MSM_DSI) && applied_dfps_fps)
-		pen_status = msm_dsi_manager_dfps_pen(dev, applied_dfps_fps);
-	/*
 	 * Wait for flush to complete:
 	 */
 	trace_msm_atomic_wait_flush_start(crtc_mask);
@@ -391,17 +357,6 @@ fallback:
 	kms->funcs->complete_commit(kms, crtc_mask);
 	unlock_crtcs(kms, crtc_mask);
 
-	/*
-	 * Vendor order is kickoff -> wait_for_commit_done -> complete_commit
-	 * -> ~2ms -> TIMING_DB_MODE=0.  commit_modeset_enables() is a no-op
-	 * for a pure dfps commit, so the interface is only really kicked by
-	 * flush_commit() above; latching earlier re-introduced the one-frame
-	 * mismatch on 60 -> 120.
-	 */
-	if (IS_ENABLED(CONFIG_DRM_MSM_DSI) && applied_dfps_fps) {
-		msleep(2);
-		msm_dsi_manager_dfps_latch(dev, applied_dfps_fps, pen_status);
-	}
 	kms->funcs->disable_commit(kms);
 
 	drm_atomic_helper_commit_hw_done(state);

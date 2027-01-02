@@ -118,9 +118,6 @@ struct dpu_encoder_phys_ops {
 	void (*cleanup_wb_job)(struct dpu_encoder_phys *phys_enc,
 			struct drm_writeback_job *job);
 	bool (*is_valid_for_commit)(struct dpu_encoder_phys *phys_enc);
-	/* dfps: reprogram the interface timing for a new refresh rate */
-	void (*dfps_update)(struct dpu_encoder_phys *phys_enc,
-			    const struct drm_display_mode *mode);
 };
 
 /**

@@ -26,21 +26,6 @@
 
 #include "dsi.h"
 #include "dsi.xml.h"
-
-/*
- * hw 2.2+ private register: DSI_DMA_SCHEDULE_CTRL. BIT(28) arms per-line DMA
- * scheduling and the low 16 bits carry the scan line at which the DMA should
- * be released. The vendor driver uses it to send commands inside VFP instead
- * of in the middle of the active scan; the generated register table does not
- * describe it, so it is defined here.
- */
-/*
- * DSI_DMA_SCHEDULE_CTRL lives at 0x100 from the physical controller base.
- * ctrl_base is shifted by cfg->io_offset (DSI_6G_REG_SHIFT = 4), so the
- * offset used here must be 0x100 - 4; otherwise every schedule write lands
- * on 0x104 while the real schedule register at 0x100 stays zero.
- */
-#define REG_DSI_DMA_SCHEDULE_CTRL			0x000000fc
 #include "sfpb.xml.h"
 #include "dsi_cfg.h"
 #include "msm_dsc_helper.h"
@@ -115,13 +100,6 @@ static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
 		DSI_CLK_CTRL_BYTECLK_ON | DSI_CLK_CTRL_ESCCLK_ON | \
 		DSI_CLK_CTRL_FORCE_ON_DYN_AHBM_HCLK)
 
-/*
- * Diagnostic knob for the VFP line at which a scheduled batch is released.
- * The computed value is VBP + VSA + VACTIVE + 1; this offset lets us sweep
- * the line at runtime instead of rebuilding for every candidate.
- */
-
-
 struct msm_dsi_host {
 	struct mipi_dsi_host base;
 
@@ -136,33 +114,6 @@ struct msm_dsi_host {
 
 	int num_bus_clks;
 	struct clk_bulk_data bus_clks[DSI_BUS_CLK_MAX];
-
-	/* set while sending a command that must not wait for a frame boundary */
-	bool skip_video_wait;
-
-	/* set while a batch is armed but must be fired by the caller */
-	bool defer_fire;
-
-	/*
-	 * Set when a batch is armed and waiting for the frame boundary.  The
-	 * VIDEO_DONE interrupt fires the DMA straight from the ISR, which is
-	 * the mainline equivalent of the vendor's vsync-triggered
-	 * DSI_CTRL_CMD_DEFER_TRIGGER path: waiting for a completion and then
-	 * triggering from the woken thread costs tens of microseconds and at
-	 * 120Hz the VFP is only ~96us.
-	 */
-	bool pending_fire;
-
-	/* slave link to trigger together with this one from the ISR */
-	struct msm_dsi_host *pending_slave;
-
-	/*
-	 * Non-zero while a batch must be released by the controller at a
-	 * specific scan line (the vendor's DSI_DMA_SCHEDULE_CTRL, 0x100).
-	 * line_no counts from the start of the frame: VBP + VSA + VACTIVE + 1,
-	 * i.e. the first line of the vertical front porch.
-	 */
-	u32 dma_sched_line;
 
 	struct clk *byte_clk;
 	struct clk *esc_clk;
@@ -205,8 +156,7 @@ struct msm_dsi_host {
 	struct drm_gem_object *tx_gem_obj;
 	struct drm_gpuvm *vm;
 	u64 tx_iova;
-	bool dfps_staged;
-	bool dma_timed_out;
+	bool dma_needs_drain;
 
 	/* DSI v2 TX buffer */
 	void *tx_buf;
@@ -218,6 +168,7 @@ struct msm_dsi_host {
 
 	struct regmap *sfpb;
 
+	struct drm_display_mode cached_mode;
 	struct drm_display_mode *mode;
 	struct drm_dsc_config *dsc;
 
@@ -936,15 +887,7 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 	data |= DSI_TRIG_CTRL_MDP_TRIGGER(TRIGGER_NONE);
 	data |= DSI_TRIG_CTRL_DMA_TRIGGER(TRIGGER_SW);
 	data |= DSI_TRIG_CTRL_STREAM(msm_host->channel);
-	/*
-	 * Do NOT set DSI_TRIG_CTRL_BLOCK_DMA_WITHIN_FRAME.  mainline sets it for
-	 * 6G v1.2+, but the vendor driver never does, and its meaning is "hold
-	 * the DMA until the MDP goes idle" - not "until the frame boundary".
-	 * With it set, a command sent at VFP start is held until the MDP is
-	 * idle again, which lands it inside the active scan and whites the
-	 * panel.  Measured: TRIG_CTRL read 0x80001004 (bit12=1) while chasing
-	 * exactly that symptom.
-	 */
+	/* Keep software triggers immediate within the selected blanking window. */
 	dsi_write(msm_host, REG_DSI_TRIG_CTRL, data);
 
 	data = DSI_CLKOUT_TIMING_CTRL_T_CLK_POST(phy_shared_timings->clk_post) |
@@ -1272,44 +1215,34 @@ static void dsi_set_tx_power_mode(int mode, struct msm_dsi_host *msm_host)
 	dsi_write(msm_host, REG_DSI_CMD_DMA_CTRL, data);
 }
 
-static void dsi_wait4video_done(struct msm_dsi_host *msm_host)
+static int dsi_wait4video_done(struct msm_dsi_host *msm_host)
 {
 	u32 ret = 0;
 	struct device *dev = &msm_host->pdev->dev;
 
-	/*
-	 * Clear a stale pending VIDEO_DONE before unmasking it: the status bit
-	 * lives one bit below the enable bit in the same register, and a
-	 * leftover pending bit fires the ISR immediately, releasing the DMA at
-	 * an arbitrary scan line (vendor clears first, dsi_ctrl.c:1051).
-	 */
-	dsi_write(msm_host, REG_DSI_INTR_CTRL,
-		  dsi_read(msm_host, REG_DSI_INTR_CTRL) |
-		  DSI_IRQ_VIDEO_DONE | DSI_IRQ_MASK_VIDEO_DONE);
-	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_VIDEO_DONE, 1);
-
+	/* Arm first; acknowledge only VIDEO_DONE while unmasking it. */
 	reinit_completion(&msm_host->video_comp);
+	dsi_intr_ctrl(msm_host, DSI_IRQ_VIDEO_DONE | DSI_IRQ_MASK_VIDEO_DONE, 1);
 
 	ret = wait_for_completion_timeout(&msm_host->video_comp,
 			msecs_to_jiffies(70));
 
-	if (ret == 0)
+	if (!ret) {
+		dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_VIDEO_DONE, 0);
 		DRM_DEV_ERROR(dev, "wait for video done timed out\n");
+		return -ETIMEDOUT;
+	}
 
-	/*
-	 * Mask intentionally left enabled: reprogramming INT_CTRL here costs
-	 * two register read-modify-writes between the vblank interrupt and the
-	 * DMA trigger, and at 120Hz the entire VFP is only ~96us.  The caller
-	 * clears it right after the trigger.
-	 */
+	/* The direct transfer masks VIDEO_DONE immediately after triggering. */
+	return 0;
 }
 
-static void dsi_wait4video_eng_busy(struct msm_dsi_host *msm_host)
+static int dsi_wait4video_eng_busy(struct msm_dsi_host *msm_host)
 {
 	u32 data;
 
 	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO))
-		return;
+		return 0;
 
 	data = dsi_read(msm_host, REG_DSI_STATUS0);
 
@@ -1319,20 +1252,12 @@ static void dsi_wait4video_eng_busy(struct msm_dsi_host *msm_host)
 	 * data already, so no need to wait in those cases
 	 */
 	if (!(data & DSI_STATUS0_VIDEO_MODE_ENGINE_BUSY))
-		return;
+		return 0;
 
-	if (msm_host->power_on && msm_host->enabled) {
-		dsi_wait4video_done(msm_host);
-		/*
-		 * Do NOT sleep here.  The original 2-4ms delay exists to skip
-		 * the BLLP of command mode, but in video mode VIDEO_DONE is the
-		 * start of VFP and VFP lasts only ~96us at 120Hz / ~600us at
-		 * 60Hz.  Sleeping 2-4ms lands the page-0x2A write straight in
-		 * the active scan, which is exactly the white/garbled panel
-		 * observed.  Measured: the timeout error never fires, so the
-		 * interrupt does arrive - the sleep was the only problem.
-		 */
-	}
+	/* Keep the interval between VIDEO_DONE and the trigger short. */
+	if (msm_host->power_on && msm_host->enabled)
+		return dsi_wait4video_done(msm_host);
+	return 0;
 }
 
 int dsi_tx_buf_alloc_6g(struct msm_dsi_host *msm_host, int size)
@@ -1420,12 +1345,7 @@ void dsi_tx_buf_put_6g(struct msm_dsi_host *msm_host)
  * prepare cmd buffer to be txed
  *
  * @offset: write position inside the tx buffer (0 for a single command)
- * @last:   mark this packet as the last one; the controller triggers the
- *          DMA transfer when it reaches a packet flagged with BIT(7), so a
- *          batch of commands is queued with offset/last and released by a
- *          single dsi_cmd_dma_tx() call - the vendor's DEFER_TRIGGER
- *          behaviour, where several DCS commands go out inside one BLLP
- *          window instead of one scan-interrupting burst each.
+ * @last:   terminate the packet list for this DMA trigger
  */
 static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
 			   const struct mipi_dsi_msg *msg,
@@ -1478,11 +1398,6 @@ static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
 
 	if (cfg_hnd->ops->tx_buf_put)
 		cfg_hnd->ops->tx_buf_put(msm_host);
-
-	if (msm_host->dma_sched_line)
-		dev_dbg(&msm_host->pdev->dev, "diag: dma_add id=%d off=%u len=%u last=%d hdr=%02x %02x %02x %02x\n",
-			 msm_host->id, offset, len, last,
-			 data[0], data[1], data[2], data[3]);
 
 	return len;
 }
@@ -1550,15 +1465,11 @@ int dsi_dma_base_get_v2(struct msm_dsi_host *msm_host, uint64_t *dma_base)
 	return 0;
 }
 
-static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len,
-			  bool own_trigger)
+static int dsi_cmd_dma_arm(struct msm_dsi_host *msm_host, int len)
 {
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	int ret;
 	uint64_t dma_base;
-	bool triggered;
-	u32 saved_trig = 0;
-	bool restore_trig = false;
 
 	ret = cfg_hnd->ops->dma_base_get(msm_host, &dma_base);
 	if (ret) {
@@ -1567,71 +1478,39 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len,
 	}
 
 	reinit_completion(&msm_host->dma_comp);
+	dsi_write(msm_host, REG_DSI_DMA_BASE, dma_base);
+	dsi_write(msm_host, REG_DSI_DMA_LEN, len);
+	return 0;
+}
 
-	/*
-	 * BLOCK_DMA_WITHIN_FRAME (TRIG_CTRL BIT12) makes the controller hold
-	 * the DMA until the MDP goes idle.  That is not the VFP boundary, and
-	 * combined with the 0x100 line schedule the two gates fight for the
-	 * trigger point, so the page-0x2A write still lands mid-scan.  The
-	 * vendor driver never sets this bit; clear it for the duration of a
-	 * scheduled transfer and restore it afterwards.
-	 */
-	if (msm_host->dma_sched_line) {
-		saved_trig = dsi_read(msm_host, REG_DSI_TRIG_CTRL);
-		dsi_write(msm_host, REG_DSI_TRIG_CTRL,
-			  saved_trig & ~DSI_TRIG_CTRL_BLOCK_DMA_WITHIN_FRAME);
-		wmb();
-		restore_trig = true;
-	}
+static int dsi_trigger_direct(struct msm_dsi_host *host, struct msm_dsi_host *slave)
+{
+	int ret = dsi_wait4video_eng_busy(host);
 
-	/*
-	 * The DMA schedule register (0x100) is armed by cmd_xfer_commit(),
-	 * which every trigger path goes through, so there is exactly one write
-	 * per controller.  Here we only decide whether the software wait is
-	 * needed: a scheduled release already lands in the VFP, so waiting for
-	 * a video-done boundary on top of it is pointless.
-	 */
-	if (!msm_host->dma_sched_line && !msm_host->skip_video_wait &&
-	    !msm_host->defer_fire)
-		dsi_wait4video_eng_busy(msm_host);
+	if (ret)
+		return ret;
 
-	if (own_trigger) {
-		/*
-		 * Each link of a bonded pair has its own command buffer, so the
-		 * batch path triggers the controllers itself instead of letting
-		 * msm_dsi_manager_cmd_xfer_trigger() push the master's dma_base
-		 * into the slave (which would make the slave read the wrong
-		 * buffer).
-		 */
-		dev_dbg(&msm_host->pdev->dev, "diag: dma_tx id=%d base=0x%llx len=%d sched=%u trig_before=0x%08x\n",
-			 msm_host->id, (unsigned long long)dma_base, len,
-			 msm_host->dma_sched_line,
-			 dsi_read(msm_host, REG_DSI_TRIG_CTRL));
-		msm_dsi_host_cmd_xfer_commit(&msm_host->base, dma_base, len);
-		triggered = !msm_host->defer_fire;
-	} else {
-		triggered = msm_dsi_manager_cmd_xfer_trigger(
-						msm_host->id, dma_base, len);
-	}
-	if (triggered) {
-		dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_VIDEO_DONE, 0);
-		ret = wait_for_completion_timeout(&msm_host->dma_comp,
-					msecs_to_jiffies(200));
-		DBG("ret=%d", ret);
-		if (ret == 0)
-			ret = -ETIMEDOUT;
-		else
-			ret = len;
-	} else {
-		ret = len;
-	}
-
-	if (restore_trig) {
-		dsi_write(msm_host, REG_DSI_TRIG_CTRL, saved_trig);
+	/* Preserve the bonded direct-write order: DSI_1 before DSI_0. */
+	if (slave) {
+		dsi_write(slave, REG_DSI_TRIG_DMA, 1);
 		wmb();
 	}
+	dsi_write(host, REG_DSI_TRIG_DMA, 1);
+	/* Order the last trigger before changing the interrupt mask. */
+	wmb();
+	dsi_intr_ctrl(host, DSI_IRQ_MASK_VIDEO_DONE, 0);
+	return 0;
+}
 
-	return ret;
+static int dsi_wait_dma_done(struct msm_dsi_host *host, struct msm_dsi_host *slave)
+{
+	unsigned long timeout = msecs_to_jiffies(200);
+
+	timeout = wait_for_completion_timeout(&host->dma_comp, timeout);
+	if (timeout && slave)
+		timeout = wait_for_completion_timeout(&slave->dma_comp, timeout);
+
+	return timeout ? 0 : -ETIMEDOUT;
 }
 
 static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
@@ -1683,19 +1562,10 @@ static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
 	return j;
 }
 
-static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
-				const struct mipi_dsi_msg *msg)
+static int dsi_check_cmd_len(struct msm_dsi_host *msm_host, int len)
 {
-	int len, ret;
 	int bllp_len = msm_host->mode->hdisplay *
 			mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8;
-
-	len = dsi_cmd_dma_add(msm_host, msg, 0, true);
-	if (len < 0) {
-		pr_err("%s: failed to add cmd type = 0x%x\n",
-			__func__,  msg->type);
-		return len;
-	}
 
 	/*
 	 * for video mode, do not send cmds more than
@@ -1713,18 +1583,31 @@ static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
 		return -EINVAL;
 	}
 
-	ret = dsi_cmd_dma_tx(msm_host, len, false);
-	if (ret < 0) {
-		pr_err("%s: cmd dma tx failed, type=0x%x, data0=0x%x, len=%d, ret=%d\n",
-			__func__, msg->type, (*(u8 *)(msg->tx_buf)), len, ret);
-		return ret;
-	} else if (ret < len) {
-		pr_err("%s: cmd dma tx failed, type=0x%x, data0=0x%x, ret=%d len=%d\n",
-			__func__, msg->type, (*(u8 *)(msg->tx_buf)), ret, len);
-		return -EIO;
-	}
+	return 0;
+}
 
-	return len;
+static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
+			   const struct mipi_dsi_msg *msg)
+{
+	int len, ret;
+
+	len = dsi_cmd_dma_add(msm_host, msg, 0, true);
+	if (len < 0)
+		return len;
+	ret = dsi_check_cmd_len(msm_host, len);
+	if (ret)
+		return ret;
+	ret = dsi_cmd_dma_arm(msm_host, len);
+	if (ret)
+		return ret;
+
+	ret = dsi_trigger_direct(msm_host, NULL);
+	if (!ret)
+		ret = dsi_wait_dma_done(msm_host, NULL);
+	if (ret)
+		pr_err("%s: cmd dma tx failed, type=0x%x, ret=%d\n",
+		       __func__, msg->type, ret);
+	return ret ?: len;
 }
 
 /* INTF counts from 1 at VSYNC, as in dpu_crtc_get_scanout_position(). */
@@ -1734,10 +1617,9 @@ static bool dsi_batch_in_vblank(const struct drm_display_mode *mode, int line)
 	int last_active = blank + mode->vdisplay;
 
 	/*
-	 * Either frame length can be live during the switch. Both CSOT modes
-	 * have the same active interval (173..2732). Allow the front porch
-	 * and the first half of the following blanking interval, leaving at
-	 * least 86 lines (~260 us) for the low-power packet before scanout.
+	 * Both CSOT modes have the same active interval (173..2732). Allow
+	 * the front porch and the first half of the following blanking
+	 * interval, leaving at least 86 lines (~260 us) before scanout.
 	 */
 	return line > last_active || (line > 0 && line <= blank / 2);
 }
@@ -1771,21 +1653,26 @@ static int dsi_trigger_batch(struct msm_dsi_host *host, struct msm_dsi_host *sla
 	return -EAGAIN;
 }
 
+static bool dsi_cmd_busy(struct msm_dsi_host *host)
+{
+	return dsi_read(host, REG_DSI_STATUS0) &
+	       (DSI_STATUS0_CMD_MODE_DMA_BUSY | DSI_STATUS0_CMD_MODE_ENGINE_BUSY);
+}
+
 /* A late completion must not satisfy a new command on the same link. */
 static bool dsi_dma_ready(struct msm_dsi_host *host)
 {
-	if (!host->dma_timed_out)
+	if (!host->dma_needs_drain)
 		return true;
 
-	if (dsi_read(host, REG_DSI_STATUS0) &
-	    (DSI_STATUS0_CMD_MODE_DMA_BUSY | DSI_STATUS0_CMD_MODE_ENGINE_BUSY))
+	if (dsi_cmd_busy(host) || (dsi_read(host, REG_DSI_INTR_CTRL) & DSI_IRQ_ERROR))
 		return false;
 
 	/* Ack only the old W1C status, then drain any IRQ already in progress. */
 	dsi_intr_ctrl(host, DSI_IRQ_CMD_DMA_DONE, 1);
 	dsi_read(host, REG_DSI_INTR_CTRL);
 	synchronize_irq(host->irq);
-	host->dma_timed_out = false;
+	host->dma_needs_drain = false;
 	return true;
 }
 
@@ -1799,45 +1686,87 @@ u32 msm_dsi_host_error_seq(struct mipi_dsi_host *host)
 }
 EXPORT_SYMBOL_GPL(msm_dsi_host_error_seq);
 
-/* Queue one DMA packet per link, with only the last command flagged. */
-int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
-				struct mipi_dsi_host *slave_host,
-				const struct mipi_dsi_msg *msgs, int count)
+static bool dsi_cmd_idle_locked(struct msm_dsi_host *host, u32 errors)
+{
+	lockdep_assert_held(&host->cmd_mutex);
+	lockdep_assert_held(&host->intr_lock);
+	return !dsi_cmd_busy(host) && !(dsi_read(host, REG_DSI_INTR_CTRL) & DSI_IRQ_ERROR) &&
+	       atomic_read(&host->error_seq) == errors;
+}
+
+/* Check the powered pair between panel commands, in the same order as TX. */
+bool msm_dsi_host_cmd_idle(struct mipi_dsi_host *host, struct mipi_dsi_host *slave_host,
+			   const u32 errors[2])
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	struct msm_dsi_host *slave = to_msm_dsi_host(slave_host);
+	unsigned long flags;
+	u32 current_errors[2];
+	bool idle = false;
+
+	if (msm_host->id != DSI_0 || slave->id != DSI_1)
+		return false;
+
+	/* The error workers need cmd_mutex. Drain both before locking either. */
+	current_errors[0] = msm_dsi_host_error_seq(host);
+	current_errors[1] = msm_dsi_host_error_seq(slave_host);
+	if (!errors)
+		errors = current_errors; /* A full reset can discard earlier faults. */
+
+	guard(mutex)(&msm_host->cmd_mutex);
+	mutex_lock_nested(&slave->cmd_mutex, SINGLE_DEPTH_NESTING);
+	if (!msm_host->power_on || !msm_host->enabled || !slave->power_on || !slave->enabled)
+		goto out;
+
+	/* Finish settling both engines before accepting either completion. */
+	if (dsi_cmd_busy(msm_host) || dsi_cmd_busy(slave))
+		usleep_range(1000, 1100);
+	spin_lock_irqsave(&msm_host->intr_lock, flags);
+	spin_lock_nested(&slave->intr_lock, SINGLE_DEPTH_NESTING);
+	idle = dsi_cmd_idle_locked(msm_host, errors[0]) && dsi_cmd_idle_locked(slave, errors[1]);
+	spin_unlock(&slave->intr_lock);
+	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+	if (!idle) {
+		msm_host->dma_needs_drain = true;
+		slave->dma_needs_drain = true;
+	}
+
+out:
+	mutex_unlock(&slave->cmd_mutex);
+	return idle;
+}
+EXPORT_SYMBOL_GPL(msm_dsi_host_cmd_idle);
+
+/*
+ * Direct initialization writes and in-video batches share the same DMA
+ * ownership. Only the latter require a running scanout to select a blank.
+ */
+static int dsi_send_cmd_locked(struct mipi_dsi_host *host,
+			       struct mipi_dsi_host *slave_host,
+			       const struct mipi_dsi_msg *msgs, int count, bool batch)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	struct msm_dsi_host *slave = slave_host ? to_msm_dsi_host(slave_host) : NULL;
 	u32 offset = 0, slave_offset = 0;
 	u32 errors, slave_errors = 0;
-	int i, len, ret, sret = 0;
+	int i, len, ret;
 
+	lockdep_assert_held(&msm_host->cmd_mutex);
 	if (!msgs || count <= 0 || slave == msm_host)
 		return -EINVAL;
-
-	guard(mutex)(&msm_host->cmd_mutex);
-	if (!msm_host->power_on || !msm_host->mode || !msm_host->enabled ||
-	    (slave && (!slave->power_on || !slave->mode || !slave->enabled)))
-		return -ENODEV;
-
-	/* Reserve this window for the three-command pen update. */
-	if (count == 1 && (READ_ONCE(msm_host->dfps_staged) ||
-			   (slave && READ_ONCE(slave->dfps_staged))))
-		return -EAGAIN;
 
 	if (slave)
 		mutex_lock_nested(&slave->cmd_mutex, SINGLE_DEPTH_NESTING);
 
+	if (!msm_host->power_on || !msm_host->mode || (batch && !msm_host->enabled) ||
+	    (slave && (!slave->power_on || !slave->mode || (batch && !slave->enabled)))) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+
 	errors = atomic_read(&msm_host->error_seq);
 	if (slave)
 		slave_errors = atomic_read(&slave->error_seq);
-
-	/* DSI_DMA_SCHEDULE_CTRL does not release queued commands on Nabu. */
-	msm_host->dma_sched_line = 0;
-	if (slave)
-		slave->dma_sched_line = 0;
-
-	msm_host->skip_video_wait = false;
-	if (slave)
-		slave->skip_video_wait = false;
 
 	/*
 	 * Go through the same prepare step as a single transfer: it brings up
@@ -1866,24 +1795,11 @@ int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
 		offset += len;
 	}
 
-	/*
-	 * Build the same three commands into the slave's own tx buffer as
-	 * well.  The slave controller reads its own IOVA, so reusing the
-	 * master's dma_base sends it an empty buffer - that is what turned the
-	 * screen fully white when only the schedule was mirrored.
-	 */
+	/* Each link owns its TX buffer, DMA address and virtual channel. */
 	if (slave) {
 		for (i = 0; i < count; i++) {
 			struct mipi_dsi_msg smsg = msgs[i];
 
-			/*
-			 * The virtual channel is baked into the packet header,
-			 * and the slave owns its own channel.  Reusing the
-			 * master's message verbatim sent the slave's batch to
-			 * the master's channel, where it was dropped - that is
-			 * what left one half of the panel unscanned (half-white)
-			 * and the touch half unconfigured.
-			 */
 			smsg.channel = slave->channel;
 			len = dsi_cmd_dma_add(slave, &smsg, slave_offset,
 					      i == count - 1);
@@ -1895,44 +1811,34 @@ int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
 		}
 	}
 
-	/* Arm both controllers before waiting for a common blanking window. */
-	msm_host->defer_fire = true;
-	if (slave)
-		slave->defer_fire = true;
-
-	ret = dsi_cmd_dma_tx(msm_host, offset, true);
-	if (slave)
-		sret = dsi_cmd_dma_tx(slave, slave_offset, true);
-
-	msm_host->defer_fire = false;
-	if (slave)
-		slave->defer_fire = false;
-
-	if (ret >= 0 && sret >= 0) {
-		unsigned long timeout = msecs_to_jiffies(200);
-
-		ret = dsi_trigger_batch(msm_host, slave);
+	if (!batch) {
+		ret = dsi_check_cmd_len(msm_host, offset);
+		if (!ret && slave)
+			ret = dsi_check_cmd_len(slave, slave_offset);
 		if (ret)
 			goto out_restore;
-
-		timeout = wait_for_completion_timeout(&msm_host->dma_comp, timeout);
-		if (timeout && slave)
-			timeout = wait_for_completion_timeout(&slave->dma_comp, timeout);
-		if (!timeout)
-			ret = -ETIMEDOUT;
-		else if (errors != atomic_read(&msm_host->error_seq) ||
-			 (slave && slave_errors != atomic_read(&slave->error_seq)))
-			ret = -EIO;
 	}
+
+	/* Neither link may fire until both completions and buffers are ready. */
+	ret = dsi_cmd_dma_arm(msm_host, offset);
+	if (!ret && slave)
+		ret = dsi_cmd_dma_arm(slave, slave_offset);
+	if (ret)
+		goto out_restore;
+
+	if (batch)
+		ret = dsi_trigger_batch(msm_host, slave);
+	else
+		ret = dsi_trigger_direct(msm_host, slave);
+	if (ret)
+		goto out_restore;
+
+	ret = dsi_wait_dma_done(msm_host, slave);
+	if (!ret && (errors != atomic_read(&msm_host->error_seq) ||
+		     (slave && slave_errors != atomic_read(&slave->error_seq))))
+		ret = -EIO;
 
 out_restore:
-	msm_host->dma_sched_line = 0;
-	msm_host->skip_video_wait = false;
-	if (slave) {
-		slave->dma_sched_line = 0;
-		slave->skip_video_wait = false;
-	}
-
 	msm_dsi_host_xfer_restore(host, &msgs[0], ret);
 	if (slave)
 		msm_dsi_host_xfer_restore(slave_host, &msgs[0], ret);
@@ -1940,9 +1846,31 @@ out_restore:
 out_unlock:
 	if (slave)
 		mutex_unlock(&slave->cmd_mutex);
-	if (ret < 0)
+	return ret;
+}
+
+int msm_dsi_host_cmd_tx_sync(struct mipi_dsi_host *host,
+			     struct mipi_dsi_host *slave_host,
+			     const struct mipi_dsi_msg *msg)
+{
+	int ret;
+
+	/* dsi_host_transfer() already holds the DSI_0 command mutex. */
+	ret = dsi_send_cmd_locked(host, slave_host, msg, 1, false);
+	if (ret)
 		return ret;
-	return sret < 0 ? sret : 0;
+
+	return msg->tx_len;
+}
+
+int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
+				struct mipi_dsi_host *slave_host,
+				const struct mipi_dsi_msg *msgs, int count)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	guard(mutex)(&msm_host->cmd_mutex);
+	return dsi_send_cmd_locked(host, slave_host, msgs, count, true);
 }
 EXPORT_SYMBOL_GPL(msm_dsi_host_send_cmd_batch);
 
@@ -2050,8 +1978,6 @@ static void dsi_clk_status(struct msm_dsi_host *msm_host)
 
 static void dsi_error(struct msm_dsi_host *msm_host)
 {
-	/* An error and CMD_DMA_DONE may be delivered in the same interrupt. */
-	atomic_inc(&msm_host->error_seq);
 	/* disable dsi error interrupt */
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 0);
 
@@ -2076,27 +2002,19 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
 
 	spin_lock_irqsave(&msm_host->intr_lock, flags);
 	isr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
+	/* Publish ERROR before acknowledging it, including alongside DMA_DONE. */
+	if (isr & DSI_IRQ_ERROR)
+		atomic_inc(&msm_host->error_seq);
 	dsi_write(msm_host, REG_DSI_INTR_CTRL, isr);
+	/* A masked status sampled by another IRQ predates the next wait. */
+	if ((isr & DSI_IRQ_VIDEO_DONE) && (isr & DSI_IRQ_MASK_VIDEO_DONE))
+		complete(&msm_host->video_comp);
 	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
 
 	DBG("isr=0x%x, id=%d", isr, msm_host->id);
 
 	if (isr & DSI_IRQ_ERROR)
 		dsi_error(msm_host);
-
-	if (isr & DSI_IRQ_VIDEO_DONE) {
-		if (msm_host->pending_fire) {
-			struct msm_dsi_host *ps = msm_host->pending_slave;
-
-			msm_host->pending_fire = false;
-			msm_host->pending_slave = NULL;
-			dsi_write(msm_host, REG_DSI_TRIG_DMA, 1);
-			if (ps)
-				dsi_write(ps, REG_DSI_TRIG_DMA, 1);
-			wmb();
-		}
-		complete(&msm_host->video_comp);
-	}
 
 	if (isr & DSI_IRQ_CMD_DMA_DONE)
 		complete(&msm_host->dma_comp);
@@ -2145,22 +2063,12 @@ static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
-	int ret;
 
 	guard(mutex)(&msm_host->cmd_mutex);
 	if (!msg || !msm_host->power_on)
 		return -EINVAL;
 
-	/*
-	 * Callers that pass MSM_DSI_MSG_SKIP_VIDEO_WAIT are sending commands
-	 * across a timing change; the video-done wait would time out there.
-	 */
-	msm_host->skip_video_wait =
-		!!(msg->flags & MSM_DSI_MSG_SKIP_VIDEO_WAIT);
-	ret = msm_dsi_manager_cmd_xfer(msm_host->id, msg);
-	msm_host->skip_video_wait = false;
-
-	return ret;
+	return msm_dsi_manager_cmd_xfer(msm_host->id, msg);
 }
 
 static const struct mipi_dsi_host_ops dsi_host_ops = {
@@ -2599,8 +2507,9 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 
-	if (status == -ETIMEDOUT)
-		msm_host->dma_timed_out = true;
+	/* ERROR can accompany DMA_DONE while the command engine is still busy. */
+	if (status == -ETIMEDOUT || status == -EIO)
+		msm_host->dma_needs_drain = true;
 
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 0);
 	dsi_write(msm_host, REG_DSI_CTRL, msm_host->dma_cmd_ctrl_restore);
@@ -2665,7 +2574,7 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 		if (ret < 2) {
 			pr_err("%s: Set max pkt size failed, %d\n",
 				__func__, ret);
-			return -EINVAL;
+			return ret < 0 ? ret : -EINVAL;
 		}
 
 		if ((cfg_hnd->major == MSM_DSI_VER_MAJOR_6G) &&
@@ -2758,38 +2667,6 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 	}
 
 	return ret;
-}
-
-void msm_dsi_host_cmd_xfer_commit(struct mipi_dsi_host *host, u32 dma_base,
-				  u32 len)
-{
-	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
-
-	/*
-	 * Both controllers of a bonded pair are triggered from here, so the
-	 * schedule has to be armed on each one individually - the register is
-	 * per controller.
-	 */
-	if (msm_host->dma_sched_line) {
-		dsi_write(msm_host, REG_DSI_DMA_SCHEDULE_CTRL,
-			  BIT(28) | (msm_host->dma_sched_line & 0xffff));
-		wmb();
-	}
-
-	dsi_write(msm_host, REG_DSI_DMA_BASE, dma_base);
-	dsi_write(msm_host, REG_DSI_DMA_LEN, len);
-	if (!msm_host->defer_fire) {
-		dsi_write(msm_host, REG_DSI_TRIG_DMA, 1);
-		/* Make sure trigger happens */
-		wmb();
-	}
-
-	if (msm_host->dma_sched_line)
-		dev_dbg(&msm_host->pdev->dev, "diag: trig_done id=%d sched_after=0x%08x trig_ctrl=0x%08x status0=0x%08x\n",
-			 msm_host->id,
-			 dsi_read(msm_host, REG_DSI_DMA_SCHEDULE_CTRL),
-			 dsi_read(msm_host, REG_DSI_TRIG_CTRL),
-			 dsi_read(msm_host, REG_DSI_STATUS0));
 }
 
 void msm_dsi_host_set_phy_mode(struct mipi_dsi_host *host,
@@ -2898,84 +2775,9 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
 	return 0;
 }
 
-/*
- * The 6G host already advances ctrl_base past the hardware version word.
- * Convert the hardware offsets here, or DB_MODE hits TPG_DMA_FIFO_RESET
- * and FLUSH writes DB_MODE instead.
- */
-#define REG_DSI_TIMING_FLUSH		(0x1e4 - DSI_6G_REG_SHIFT)
-#define REG_DSI_TIMING_DB_MODE		(0x1e8 - DSI_6G_REG_SHIFT)
-
-void msm_dsi_host_dfps_latch(struct mipi_dsi_host *host)
-{
-	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
-
-	if (!msm_host)
-		return;
-
-	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, 0);
-	wmb();
-	WRITE_ONCE(msm_host->dfps_staged, false);
-}
-
-static void dsi_dfps_stage(struct msm_dsi_host *msm_host,
-			   const struct drm_display_mode *mode)
-{
-	/*
-	 * Vendor order: DSI writes the new timing into the shadow registers
-	 * (DB_MODE=1), the DPU interface is kicked over to the new timing, and
-	 * only then does DSI commit (DB_MODE=0) - so the panel never sees a
-	 * frame where the controller and the interface disagree.  Doing it the
-	 * other way round (DSI immediate, DPU afterwards) is what still showed
-	 * a very short duplicated frame on 60 -> 120.
-	 */
-	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, 1);
-	wmb();
-
-	drm_mode_copy(msm_host->mode, mode);
-	dsi_timing_setup(msm_host, true);
-
-	/* Flush the shadow timings before the DPU kickoff. */
-	dsi_write(msm_host, REG_DSI_TIMING_FLUSH, 1);
-	wmb();
-}
-
-bool msm_dsi_host_dfps_ready(struct mipi_dsi_host *host)
-{
-	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
-
-	return msm_host->mode && msm_host->power_on && msm_host->enabled &&
-	       (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO);
-}
-
-int msm_dsi_host_dfps_update(struct mipi_dsi_host *host, struct mipi_dsi_host *slave,
-			     const struct drm_display_mode *mode)
-{
-	struct msm_dsi_host *left = to_msm_dsi_host(host);
-	struct msm_dsi_host *right = to_msm_dsi_host(slave);
-	int ret = -ENODEV;
-
-	/* Preflight both links before arming either shadow register bank. */
-	guard(mutex)(&left->cmd_mutex);
-	guard(mutex)(&left->dev_mutex);
-	mutex_lock_nested(&right->dev_mutex, SINGLE_DEPTH_NESTING);
-	if (msm_dsi_host_dfps_ready(host) && msm_dsi_host_dfps_ready(slave)) {
-		WRITE_ONCE(left->dfps_staged, true);
-		WRITE_ONCE(right->dfps_staged, true);
-		dsi_dfps_stage(left, mode);
-		dsi_dfps_stage(right, mode);
-		ret = 0;
-	}
-	mutex_unlock(&right->dev_mutex);
-
-	return ret;
-}
-
 /**
- * msm_dsi_host_dfps_get_fps() - current dfps refresh rate
+ * msm_dsi_host_dfps_get_fps() - refresh rate programmed for panel initialization
  * @host: DSI host
- *
- * The controller's copy includes both full modesets and porch changes.
  */
 u32 msm_dsi_host_dfps_get_fps(struct mipi_dsi_host *host)
 {
@@ -3128,23 +2930,18 @@ unlock_ret:
 	return 0;
 }
 
-int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
-				  const struct drm_display_mode *mode)
+void msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
+				   const struct drm_display_mode *mode)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
-	if (msm_host->mode) {
-		drm_mode_destroy(msm_host->dev, msm_host->mode);
-		msm_host->mode = NULL;
-	}
-
-	msm_host->mode = drm_mode_duplicate(msm_host->dev, mode);
-	if (!msm_host->mode) {
-		pr_err("%s: cannot duplicate mode\n", __func__);
-		return -ENOMEM;
-	}
-
-	return 0;
+	/*
+	 * Bridge mode_set cannot report an allocation failure. Keep a copy
+	 * for the lifetime of the host so a modeset or resume cannot leave
+	 * one half of a bonded display without its adjusted timing.
+	 */
+	drm_mode_copy(&msm_host->cached_mode, mode);
+	msm_host->mode = &msm_host->cached_mode;
 }
 
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,

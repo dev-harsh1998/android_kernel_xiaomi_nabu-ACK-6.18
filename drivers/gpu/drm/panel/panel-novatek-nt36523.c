@@ -29,12 +29,6 @@
 #define DSI_NUM_MIN 1
 #define NABU_DIM_ATTEMPTS 4
 
-enum nabu_dim_retry {
-	NABU_DIM_IDLE,
-	NABU_DIM_CAN_DEFER,
-	NABU_DIM_WAIT_SYNC,
-};
-
 struct panel_info {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi[2];
@@ -48,11 +42,8 @@ struct panel_info {
 	struct nabu_panel wake_panel;
 	/* Serialize shutdown with panel power and touch notifications. */
 	struct mutex lifecycle_lock;
-	/* Serialize live pen page changes and their result with dimming. */
-	struct mutex page_lock;
-	enum nabu_dim_retry dim_retry;
+	/* Set during prepare, consumed by dimming_work before any dimming. */
 	bool pen_pending;
-	bool sync_failed;
 	bool gesture_pending;
 	u32 sleep_errors[2];
 	bool retained;
@@ -96,26 +87,27 @@ static inline struct panel_info *to_panel_info(struct drm_panel *panel)
  * (qcom,mdss-dsi-dispparam-pen-120hz-command / -60hz-command): enter page 0x2A,
  * write 0x0d for 120 Hz or 0x0c for 60 Hz to reg 0x23, return to page 0x10.
  */
-static struct panel_info *nabu_sync_panel;
-
-/* Send the new TDDI rate after kickoff and before the DSI timing latch. */
-static int nabu_sync_pen_fps(u32 fps)
+static bool nabu_links_ok(struct panel_info *pinfo, const u32 errors[2])
 {
-	struct panel_info *pinfo = nabu_sync_panel;
-	struct mipi_dsi_device *dsi;
+	return msm_dsi_host_cmd_idle(pinfo->dsi[0]->host, pinfo->dsi[1]->host, errors);
+}
+
+static int nabu_recover_pen_sync(struct panel_info *pinfo, u32 fps)
+{
+	struct mipi_dsi_device *dsi = pinfo->dsi[0];
 	struct mipi_dsi_msg msgs[3];
 	u8 page[2] = { 0xff, 0x2a };
 	u8 rate[2] = { 0x23, 0x00 };
 	u8 restore[2] = { 0xff, 0x10 };
+	u32 errors[2];
 	int ret;
 
-	if (!pinfo || !pinfo->dsi[0] || !READ_ONCE(pinfo->panel.prepared))
+	if (!dsi || !pinfo->dsi[1] || !READ_ONCE(pinfo->panel.prepared))
 		return -ENODEV;
 
 	if (fps != 120 && fps != 60)
 		return -EINVAL;
 
-	dsi = pinfo->dsi[0];
 	rate[1] = (fps == 120) ? 0x0d : 0x0c;
 
 	memset(msgs, 0, sizeof(msgs));
@@ -130,42 +122,21 @@ static int nabu_sync_pen_fps(u32 fps)
 	msgs[2] = msgs[0];
 	msgs[2].tx_buf = restore;
 
-	/*
-	 * Keep all three writes in one HS batch during video blanking.
-	 * A live LP update can complete on both links near VSYNC but still
-	 * leave the TDDI stalled after a 120 to 60 Hz switch.
-	 */
-	guard(mutex)(&pinfo->page_lock);
-	ret = msm_dsi_host_send_cmd_batch(dsi->host,
-					  pinfo->dsi[1] ? pinfo->dsi[1]->host : NULL,
-					  msgs, 3);
-	pinfo->sync_failed = ret != 0;
-	if (!ret && pinfo->dim_retry == NABU_DIM_WAIT_SYNC) {
-		/* Consume the retry before dropping page_lock or racing blank. */
-		pinfo->dim_retry = NABU_DIM_IDLE;
-		queue_delayed_work(system_freezable_wq, &pinfo->dimming_work,
-				   msecs_to_jiffies(20));
-	}
-
-	dev_dbg(&dsi->dev, "sync-pen %u Hz -> %d\n", fps, ret);
+	/* Video is already running. Restore both pages in the same HS batch. */
+	errors[0] = msm_dsi_host_error_seq(dsi->host);
+	errors[1] = msm_dsi_host_error_seq(pinfo->dsi[1]->host);
+	ret = msm_dsi_host_send_cmd_batch(dsi->host, pinfo->dsi[1]->host, msgs, 3);
+	if (!nabu_links_ok(pinfo, errors) && !ret)
+		return -EIO;
 
 	return ret;
 }
 
 /*
- * Re-apply the touch sync period without going through the VFP scheduler.
- * Called from the panel init sequence, where the video engine is not running
- * yet, so the batch path (which waits for an INTF scan line) would only burn
- * its guard timeout.
- *
- * Vendor does exactly this from dsi_panel_post_enable() on every panel
- * enable: the DDIC loses page 0x2A / reg 0x23 whenever it is powered down or
- * reset on blank.  Without the re-apply a 60Hz session that blanks once comes
- * back with the display at 60Hz but the touch sync at the 120Hz default, and
- * the NT36523 firmware resets itself (0xFD storm -> Recover for fw reset ->
- * firmware download races the next blank -> dead touch until the next wake).
+ * Reapply the touch sync period after reset, before scanout starts. A
+ * blanking-window batch needs a running timing engine, so use direct writes.
  */
-static int nabu_sync_pen_direct(struct panel_info *pinfo, u32 fps)
+static int nabu_sync_pen_direct(struct panel_info *pinfo, u32 fps, const u32 errors[2])
 {
 	struct mipi_dsi_device *dsi0, *dsi1;
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = NULL };
@@ -195,12 +166,12 @@ static int nabu_sync_pen_direct(struct panel_info *pinfo, u32 fps)
 	right = mipi_dsi_dcs_write_buffer_chatty(dsi1, restore, ARRAY_SIZE(restore));
 	if (!dsi_ctx.accum_err)
 		dsi_ctx.accum_err = left ?: right;
+	if (!nabu_links_ok(pinfo, errors) && !dsi_ctx.accum_err)
+		dsi_ctx.accum_err = -EIO;
 
 	if (dsi_ctx.accum_err)
 		dev_warn(&dsi0->dev, "sync-pen reapply (%u Hz) failed: %d\n",
 			 fps, dsi_ctx.accum_err);
-	else
-		dev_info(&dsi0->dev, "sync-pen reapplied for %u Hz after init\n", fps);
 
 	return dsi_ctx.accum_err;
 }
@@ -630,7 +601,12 @@ static int nabu_csot_init_sequence(struct panel_info *pinfo)
 	struct mipi_dsi_device *dsi0 = pinfo->dsi[0];
 	struct mipi_dsi_device *dsi1 = pinfo->dsi[1];
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = NULL };
+	u32 errors[2];
 	u32 fps;
+
+	/* A link error can arrive after DMA completion, even during sleep-out. */
+	errors[0] = msm_dsi_host_error_seq(dsi0->host);
+	errors[1] = msm_dsi_host_error_seq(dsi1->host);
 
 	/* No datasheet, so write magic init sequence directly */
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0xff, 0x10);
@@ -834,6 +810,11 @@ static int nabu_csot_init_sequence(struct panel_info *pinfo)
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0xff, 0x10);
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x11);
 	msleep(70);
+	if (dsi_ctx.accum_err)
+		return dsi_ctx.accum_err;
+	if (!nabu_links_ok(pinfo, errors))
+		return -EIO;
+
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x29);
 
 	if (dsi_ctx.accum_err)
@@ -847,8 +828,10 @@ static int nabu_csot_init_sequence(struct panel_info *pinfo)
 	 * a touch-only failure and retry before dimming.
 	 */
 	fps = msm_dsi_host_dfps_get_fps(dsi0->host);
-	pinfo->pen_pending = nabu_sync_pen_direct(pinfo, fps) != 0;
-	pinfo->sync_failed = pinfo->pen_pending;
+	/* Carry the original error sequence through the first pen write. */
+	if (!nabu_links_ok(pinfo, errors))
+		return -EIO;
+	pinfo->pen_pending = nabu_sync_pen_direct(pinfo, fps, errors) != 0;
 
 	return 0;
 }
@@ -1458,7 +1441,6 @@ static void nabu_panel_notify(struct nabu_panel *panel, enum nabu_panel_event ev
 		    gpiod_get_value_cansleep(pinfo->reset_gpio) == 0 &&
 		    nabu_drm_touch(NABU_TOUCH_ARM)) {
 			pinfo->gesture_pending = false;
-			dev_dbg(pinfo->panel.dev, "gesture wake armed\n");
 			return;
 		}
 		dev_warn_ratelimited(pinfo->panel.dev, "gesture entry cancelled\n");
@@ -1511,6 +1493,20 @@ static int nt36523_prepare(struct drm_panel *panel)
 	nt36523_reset(pinfo);
 
 	ret = pinfo->desc->init_sequence(pinfo);
+	if (pinfo->desc == &nabu_csot_desc && (ret == -ETIMEDOUT || ret == -EIO)) {
+		/*
+		 * A partially delivered sequence can leave the two halves on
+		 * different pages. Allow any sleep-out to settle, then reset
+		 * both once, before scanout or touch startup. The next transfer
+		 * also drains late DMA completions before reusing either buffer.
+		 */
+		msleep(120);
+		if (nabu_links_ok(pinfo, NULL)) {
+			dev_warn_ratelimited(panel->dev, "retrying panel init: %d\n", ret);
+			nt36523_reset(pinfo);
+			ret = pinfo->desc->init_sequence(pinfo);
+		}
+	}
 	if (ret < 0) {
 		nt36523_power_off(pinfo);
 		dev_err(panel->dev, "failed to initialize panel: %d\n", ret);
@@ -1520,20 +1516,6 @@ static int nt36523_prepare(struct drm_panel *panel)
 	/* Nabu's init sequence already sent display-on on both links. */
 	pinfo->display_on = pinfo->desc == &nabu_csot_desc;
 	return 0;
-}
-
-static void nabu_enable_dfps(struct panel_info *pinfo)
-{
-	msm_dsi_set_dfps_panel(pinfo->desc->modes, pinfo->desc->num_modes,
-			       nabu_sync_pen_fps);
-}
-
-static void nabu_disable_dfps(struct panel_info *pinfo)
-{
-	if (nabu_sync_panel == pinfo) {
-		msm_dsi_set_dfps_panel(NULL, 0, NULL);
-		nabu_sync_panel = NULL;
-	}
 }
 
 static void nabu_dimming_work(struct work_struct *work)
@@ -1551,32 +1533,21 @@ static void nabu_dimming_work(struct work_struct *work)
 	};
 	int i, ret;
 
-	/* No seamless switch can race recovery until the hook is published. */
+	/*
+	 * This worker is the only page writer during video. Disable and
+	 * shutdown drain it before checking pen_pending or sending sleep.
+	 */
 	if (pinfo->pen_pending) {
-		ret = nabu_sync_pen_fps(msm_dsi_host_dfps_get_fps(dsi->host));
+		ret = nabu_recover_pen_sync(pinfo, msm_dsi_host_dfps_get_fps(dsi->host));
 		if (ret) {
-			dev_warn(&dsi->dev, "pen recovery failed, keeping full modesets: %d\n",
-				 ret);
+			dev_warn(&dsi->dev, "panel touch synchronization failed: %d\n", ret);
 			return;
 		}
 		pinfo->pen_pending = false;
-		nabu_enable_dfps(pinfo);
 	}
 
-	/* A failed pen batch may have left either half on the vendor page. */
 	for (i = 0; i < NABU_DIM_ATTEMPTS; i++) {
-		scoped_guard(mutex, &pinfo->page_lock) {
-			if (pinfo->sync_failed && i == NABU_DIM_ATTEMPTS - 1 &&
-			    pinfo->dim_retry == NABU_DIM_CAN_DEFER) {
-				/* Only a successful pen batch can restore the page. */
-				pinfo->dim_retry = NABU_DIM_WAIT_SYNC;
-				return;
-			}
-			ret = -EAGAIN;
-			if (!pinfo->sync_failed)
-				ret = msm_dsi_host_send_cmd_batch(dsi->host, pinfo->dsi[1]->host,
-								  &msg, 1);
-		}
+		ret = msm_dsi_host_send_cmd_batch(dsi->host, pinfo->dsi[1]->host, &msg, 1);
 		if (ret != -EAGAIN)
 			break;
 		msleep(20);
@@ -1599,7 +1570,7 @@ static void nabu_touch_notify(struct panel_info *pinfo, bool active)
 		return;
 	pinfo->touch_active = active;
 	if (!active && !pinfo->shutting_down && !pinfo->vddio_fault &&
-	    !pinfo->pen_pending && !pinfo->sync_failed && msm_dsi_panel_powerdown()) {
+	    !pinfo->pen_pending && msm_dsi_panel_powerdown()) {
 		/* Include any link error while touch enters gesture mode. */
 		for (i = 0; i < 2; i++)
 			pinfo->sleep_errors[i] = msm_dsi_host_error_seq(pinfo->dsi[i]->host);
@@ -1620,11 +1591,6 @@ static int nt36523_enable(struct drm_panel *panel)
 	if (pinfo->desc == &nabu_csot_desc) {
 		if (!panel->prepared || pinfo->shutting_down)
 			return -EIO;
-		/* One deferred pass per enable, before publishing the callback. */
-		pinfo->dim_retry = NABU_DIM_CAN_DEFER;
-		nabu_sync_panel = pinfo;
-		if (!pinfo->pen_pending)
-			nabu_enable_dfps(pinfo);
 		mod_delayed_work(system_freezable_wq, &pinfo->dimming_work,
 				 msecs_to_jiffies(120));
 		nabu_touch_notify(pinfo, true);
@@ -1634,10 +1600,8 @@ static int nt36523_enable(struct drm_panel *panel)
 }
 
 /*
- * Ordinary synchronized DCS writes wait only on the trigger controller.
- * The batch path uses each host's own buffer and waits for both DMAs.
- * Use HS while video is running. LP can complete on both links but leave
- * the touch MCU waiting for the display to sleep indefinitely.
+ * Use a blanking-window HS batch while video is running. LP can complete
+ * on both links but leave the touch MCU waiting for the display to sleep.
  */
 static int nabu_sleep_command(struct panel_info *pinfo, u8 cmd)
 {
@@ -1688,24 +1652,12 @@ done:
 	pinfo->display_on = false;
 }
 
-static void nabu_stop_dim_retry(struct panel_info *pinfo)
-{
-	if (pinfo->desc != &nabu_csot_desc)
-		return;
-
-	/* Close the enqueue path before draining work without page_lock. */
-	guard(mutex)(&pinfo->page_lock);
-	pinfo->dim_retry = NABU_DIM_IDLE;
-}
-
 static int nt36523_disable(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
 
 	guard(mutex)(&pinfo->lifecycle_lock);
-	nabu_stop_dim_retry(pinfo);
 	cancel_delayed_work_sync(&pinfo->dimming_work);
-	nabu_disable_dfps(pinfo);
 	nabu_touch_notify(pinfo, false);
 	nt36523_sleep(pinfo);
 
@@ -1717,9 +1669,7 @@ static int nt36523_unprepare(struct drm_panel *panel)
 	struct panel_info *pinfo = to_panel_info(panel);
 
 	guard(mutex)(&pinfo->lifecycle_lock);
-	nabu_stop_dim_retry(pinfo);
 	cancel_delayed_work_sync(&pinfo->dimming_work);
-	nabu_disable_dfps(pinfo);
 	nabu_touch_notify(pinfo, false);
 	/* Shutdown between prepare and enable makes DRM skip disable. */
 	if (pinfo->display_on)
@@ -1744,9 +1694,7 @@ static void nt36523_shutdown(struct mipi_dsi_device *dsi)
 
 	scoped_guard(mutex, &pinfo->lifecycle_lock) {
 		pinfo->shutting_down = pinfo->desc == &nabu_csot_desc;
-		nabu_stop_dim_retry(pinfo);
 		disable_delayed_work_sync(&pinfo->dimming_work);
-		nabu_disable_dfps(pinfo);
 		nabu_touch_notify(pinfo, false);
 		if (pinfo->retained) {
 			nabu_disarm(pinfo);
@@ -1890,7 +1838,6 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 
 	INIT_DELAYED_WORK(&pinfo->dimming_work, nabu_dimming_work);
 	mutex_init(&pinfo->lifecycle_lock);
-	mutex_init(&pinfo->page_lock);
 
 	pinfo->vddio = devm_regulator_get(dev, "vddio");
 	if (IS_ERR(pinfo->vddio))

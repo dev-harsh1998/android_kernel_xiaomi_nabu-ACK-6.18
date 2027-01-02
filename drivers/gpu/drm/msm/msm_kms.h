@@ -255,24 +255,10 @@ static inline void msm_drm_kms_uninit(struct device *dev)
 
 #endif
 
-/*
- * dfps: the DSI controller on its own only changes how the panel is clocked
- * out. The DPU INTF is what generates the vsync that paces the whole
- * pipeline, so the refresh rate only really changes when both sides move.
- * DSI stages its timing before the DPU programs the interface.
- */
-bool msm_dpu_dfps_ready(struct drm_encoder *enc);
-void msm_dpu_dfps_set(struct drm_encoder *enc, const struct drm_display_mode *mode);
-
 /* real-time scan line of the video interface, -1 when unavailable */
 int msm_dpu_dfps_line_count(struct drm_encoder *enc);
 
-/*
- * The nabu panel is a TDDI part: its touch controller is clocked off the
- * display timing and has to be told about every refresh-rate change, or its
- * firmware watchdog trips and touch stops scanning. The panel driver installs
- * this hook; the dfps path calls it after reprogramming the timing.
- */
+/* Compatibility with older Nabu panel modules. */
 void msm_dsi_set_dfps_panel(const struct drm_display_mode *modes, unsigned int count,
 			    int (*sync_pen)(u32 fps));
 
@@ -283,25 +269,14 @@ int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
 				struct mipi_dsi_host *slave_host,
 				const struct mipi_dsi_msg *msgs, int count);
 
-void msm_dsi_manager_dfps_sysfs(struct drm_device *dev, bool enable);
 bool msm_dsi_manager_blanking(struct drm_atomic_state *state);
 bool msm_dsi_panel_powerdown(void);
 void msm_dsi_panel_powerdown_failed(void);
 bool msm_dsi_panel_restoring(void);
 u32 msm_dsi_host_error_seq(struct mipi_dsi_host *host);
-bool msm_dsi_manager_dfps_can_switch(const struct drm_crtc_state *old,
-				    const struct drm_crtc_state *new);
-int msm_dsi_manager_dfps_commit_apply(const struct drm_display_mode *mode);
+bool msm_dsi_host_cmd_idle(struct mipi_dsi_host *host, struct mipi_dsi_host *slave_host,
+			   const u32 errors[2]);
 /* refresh rate the DSI controller is currently programmed for */
 u32 msm_dsi_host_dfps_get_fps(struct mipi_dsi_host *host);
-void msm_dsi_manager_dfps_latch(struct drm_device *dev, u32 fps, int pen_status);
-int msm_dsi_manager_dfps_pen(struct drm_device *dev, u32 fps);
-
-/*
- * Internal DSI message flag (not a DRM ABI): send the command without waiting
- * for a video-done frame boundary. Needed by the TDDI sync-pen command, whose
- * 70 ms wait cannot be satisfied while the frame timing is changing.
- */
-#define MSM_DSI_MSG_SKIP_VIDEO_WAIT	BIT(2)
 
 #endif /* __MSM_KMS_H__ */

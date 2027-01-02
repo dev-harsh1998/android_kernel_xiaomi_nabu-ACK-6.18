@@ -441,46 +441,6 @@ end:
 	return ret;
 }
 
-/*
- * dpu_encoder_phys_vid_dfps_update() - change the interface refresh rate
- * @phys_enc: physical encoder
- * @mode:     checked timing shared by both DSI links and the DPU
- *
- * Only the INTF timing has to move: the pixel clock stays put, the extra
- * blanking goes into VFP, and the register writes land in the CTL
- * double-buffer so they take effect on the next flush instead of tearing
- * the frame that is currently being scanned out.
- */
-static void dpu_encoder_phys_vid_dfps_update(
-		struct dpu_encoder_phys *phys_enc, const struct drm_display_mode *mode)
-{
-	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
-	unsigned long lock_flags;
-
-	if (!phys_enc->hw_intf || phys_enc->intf_mode != INTF_MODE_VIDEO)
-		return;
-
-	/* The mode already contains the target VFP, including on resume. */
-	drm_mode_copy(&phys_enc->cached_mode, mode);
-	dpu_encoder_phys_vid_setup_timing_engine(phys_enc);
-
-	/*
-	 * Only mark the interface as needing a flush; do NOT trigger it here.
-	 * The private trigger pushed the new INTF timing out on its own, one
-	 * frame ahead of the plane flip in the same commit - that mismatch is
-	 * the last visible artefact (a repeated frame going 60 -> 120).  The
-	 * kickoff in msm_atomic flush_commit() will flush it together with the
-	 * planes, which is what the vendor path does as well.
-	 */
-	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
-	if (ctl && ctl->ops.update_pending_flush_intf)
-		ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
-	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
-
-	DPU_DEBUG_VIDENC(phys_enc, "dfps intf%u -> %u Hz\n",
-			 phys_enc->hw_intf->idx - INTF_0, drm_mode_vrefresh(mode));
-}
-
 static void dpu_encoder_phys_vid_enable(struct dpu_encoder_phys *phys_enc)
 {
 	struct dpu_hw_ctl *ctl;
@@ -803,7 +763,6 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 	ops->needs_single_flush = dpu_encoder_phys_vid_needs_single_flush;
 	ops->get_line_count = dpu_encoder_phys_vid_get_line_count;
 	ops->get_frame_count = dpu_encoder_phys_vid_get_frame_count;
-	ops->dfps_update = dpu_encoder_phys_vid_dfps_update;
 }
 
 /**

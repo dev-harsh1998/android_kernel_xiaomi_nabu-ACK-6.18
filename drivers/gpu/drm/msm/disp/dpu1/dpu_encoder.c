@@ -3032,11 +3032,7 @@ void dpu_encoder_phys_init(struct dpu_encoder_phys *phys_enc,
 	init_waitqueue_head(&phys_enc->pending_kickoff_wq);
 }
 
-/*
- * dfps: the DSI path calls this after reprogramming its own timing. The DPU
- * INTF is what generates the vsync that paces the pipeline, so the refresh
- * rate only really changes once both sides move together.
- */
+/* DSI batches need a live scan line to find the common blanking interval. */
 int msm_dpu_dfps_line_count(struct drm_encoder *enc)
 {
 	struct dpu_encoder_phys *phys;
@@ -3049,37 +3045,4 @@ int msm_dpu_dfps_line_count(struct drm_encoder *enc)
 		return -1;
 
 	return phys->ops.get_line_count(phys);
-}
-
-bool msm_dpu_dfps_ready(struct drm_encoder *enc)
-{
-	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(enc);
-	unsigned int i;
-
-	if (!dpu_enc->cur_master || !dpu_enc->cur_slave || dpu_enc->num_phys_encs != 2)
-		return false;
-
-	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
-		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
-
-		if (!phys || !phys->ops.dfps_update || !phys->hw_ctl || !phys->hw_intf ||
-		    !phys->hw_pp || !phys->hw_ctl->ops.setup_intf_cfg ||
-		    !phys->hw_intf->ops.setup_timing_gen ||
-		    !phys->hw_ctl->ops.update_pending_flush_intf ||
-		    phys->intf_mode != INTF_MODE_VIDEO)
-			return false;
-	}
-	return true;
-}
-
-void msm_dpu_dfps_set(struct drm_encoder *enc, const struct drm_display_mode *mode)
-{
-	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(enc);
-	unsigned int i;
-
-	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
-		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
-
-		phys->ops.dfps_update(phys, mode);
-	}
 }
