@@ -136,8 +136,14 @@ int msm_atomic_init_pending_timer(struct msm_pending_timer *timer,
 
 void msm_atomic_destroy_pending_timer(struct msm_pending_timer *timer)
 {
-	if (timer->worker)
-		kthread_destroy_worker(timer->worker);
+	if (!timer->worker)
+		return;
+
+	/* A modeset can fold in a cursor update with its timer still armed. */
+	hrtimer_cancel(&timer->work.timer);
+	kthread_destroy_worker(timer->worker);
+	timer->worker = NULL;
+	timer->work.worker = NULL;
 }
 
 static bool can_do_async(struct drm_atomic_state *state,

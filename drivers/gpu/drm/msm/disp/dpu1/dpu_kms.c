@@ -400,7 +400,11 @@ static int dpu_kms_global_obj_init(struct dpu_kms *dpu_kms)
 
 static void dpu_kms_global_obj_fini(struct dpu_kms *dpu_kms)
 {
+	if (!dpu_kms->global_state.state)
+		return;
+
 	drm_atomic_private_obj_fini(&dpu_kms->global_state);
+	dpu_kms->global_state.state = NULL;
 }
 
 static int dpu_kms_parse_data_bus_icc_path(struct dpu_kms *dpu_kms)
@@ -919,8 +923,10 @@ static void dpu_kms_destroy(struct msm_kms *kms)
 
 	msm_kms_destroy(&dpu_kms->base);
 
-	if (dpu_kms->rpm_enabled)
+	if (dpu_kms->rpm_enabled) {
 		pm_runtime_disable(&dpu_kms->pdev->dev);
+		dpu_kms->rpm_enabled = false;
+	}
 }
 
 static int dpu_irq_postinstall(struct msm_kms *kms)

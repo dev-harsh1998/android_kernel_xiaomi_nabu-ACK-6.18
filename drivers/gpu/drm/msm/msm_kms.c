@@ -13,6 +13,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_mode_config.h>
 #include <drm/drm_notifier.h>
+#include <drm/drm_self_refresh_helper.h>
 #include <drm/drm_vblank.h>
 #include <drm/clients/drm_client_setup.h>
 
@@ -81,14 +82,13 @@ static int msm_irq_install(struct drm_device *dev, unsigned int irq)
 	if (ret)
 		return ret;
 
-	kms->irq_requested = true;
-
 	ret = msm_irq_postinstall(dev);
 	if (ret) {
 		free_irq(irq, dev);
 		return ret;
 	}
 
+	kms->irq_requested = true;
 	return 0;
 }
 
@@ -97,9 +97,18 @@ static void msm_irq_uninstall(struct drm_device *dev)
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 
-	kms->funcs->irq_uninstall(kms);
-	if (kms->irq_requested)
+	if (!kms->irq_requested)
+		return;
+
+	if (pm_runtime_resume_and_get(dev->dev) >= 0) {
+		kms->funcs->irq_uninstall(kms);
 		free_irq(kms->irq, dev);
+		pm_runtime_put_sync(dev->dev);
+	} else {
+		dev_err(dev->dev, "Cannot power display for IRQ uninstall\n");
+		free_irq(kms->irq, dev);
+	}
+	kms->irq_requested = false;
 }
 
 struct msm_vblank_work {
@@ -250,34 +259,38 @@ void msm_drm_kms_uninit(struct device *dev)
 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
 	struct drm_device *ddev = priv->dev;
 	struct msm_kms *kms = priv->kms;
+	struct drm_crtc *crtc;
 	int i;
 
 	BUG_ON(!kms);
 
-	msm_mmu_set_fault_handler(to_msm_vm(kms->vm)->mmu, kms, NULL);
+	drm_kms_helper_poll_fini(ddev);
+	drm_for_each_crtc(crtc, ddev)
+		drm_self_refresh_helper_cleanup(crtc);
 
-	/* We must cancel and cleanup any pending vblank enable/disable
-	 * work before msm_irq_uninstall() to avoid work re-enabling an
-	 * irq after uninstall has disabled it.
-	 */
+	if (kms->vm)
+		msm_mmu_set_fault_handler(to_msm_vm(kms->vm)->mmu, kms, NULL);
 
-	flush_workqueue(kms->wq);
+	/* Stop deferred commits before draining their vblank requests. */
+	for (i = 0; i < ARRAY_SIZE(kms->pending_timers); i++)
+		msm_atomic_destroy_pending_timer(&kms->pending_timers[i]);
+	kms->pending_crtc_mask = 0;
+	if (kms->wq)
+		flush_workqueue(kms->wq);
 
-	/* clean up event worker threads */
+	/* Frame IRQs can still queue work on the CRTC event threads. */
+	msm_irq_uninstall(ddev);
 	for (i = 0; i < MAX_CRTCS; i++) {
-		if (kms->event_thread[i].worker)
+		if (kms->event_thread[i].worker) {
 			kthread_destroy_worker(kms->event_thread[i].worker);
+			kms->event_thread[i].worker = NULL;
+		}
 	}
 
-	drm_kms_helper_poll_fini(ddev);
-
-	pm_runtime_get_sync(dev);
-	msm_irq_uninstall(ddev);
-	pm_runtime_put_sync(dev);
-
 	msm_disp_snapshot_destroy(ddev);
+	kms->dump_worker = NULL;
 
-	if (kms && kms->funcs)
+	if (kms->funcs)
 		kms->funcs->destroy(kms);
 }
 
@@ -344,7 +357,11 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 		goto err_msm_uninit;
 	}
 
-	pm_runtime_get_sync(dev);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0) {
+		dev_err(dev, "Failed to power display for IRQ install: %d\n", ret);
+		goto err_msm_uninit;
+	}
 	ret = msm_irq_install(ddev, kms->irq);
 	pm_runtime_put_sync(dev);
 	if (ret < 0) {
