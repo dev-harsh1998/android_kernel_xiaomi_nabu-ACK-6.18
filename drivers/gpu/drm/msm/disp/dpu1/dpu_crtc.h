@@ -127,7 +127,9 @@ struct dpu_crtc_frame_event {
  * @event         : Pointer to last received drm vblank event. If there is a
  *                  pending vblank event, this will be non-null.
  * @vsync_count   : Running count of received vsync events
- * @drm_requested_vblank : Whether vblanks have been enabled in the encoder
+ * @vblank_work : Apply DRM's vblank request in process context
+ * @vblank_requested : Desired DRM IRQ reference, protected by dev->vbl_lock
+ * @vblank_applied : DRM IRQ reference held by the worker
  * @property_info : Opaque structure for generic property support
  * @property_defaults : Array of default values for generic property support
  * @vblank_cb_count : count of vblank callback since last reset
@@ -160,6 +162,9 @@ struct dpu_crtc {
 	struct drm_pending_vblank_event *event;
 	u32 vsync_count;
 
+	struct work_struct vblank_work;
+	bool vblank_requested;
+	bool vblank_applied;
 	u32 vblank_cb_count;
 	u64 play_count;
 	ktime_t vblank_cb_time;
@@ -243,8 +248,6 @@ static inline int dpu_crtc_frame_pending(struct drm_crtc *crtc)
 
 int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 				struct drm_crtc_state *new_crtc_state);
-
-int dpu_crtc_vblank(struct drm_crtc *crtc, bool en);
 
 void dpu_crtc_vblank_callback(struct drm_crtc *crtc);
 

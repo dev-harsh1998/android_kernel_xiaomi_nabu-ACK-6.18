@@ -1181,6 +1181,12 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 
 	/* Disable/save vblank irq handling */
 	drm_crtc_vblank_off(crtc);
+	/*
+	 * DRM drains its vblank worker, but MSM queues IRQ control separately.
+	 * Finish the final disable while the encoder is still assigned and the
+	 * CRTC holds its runtime PM reference.
+	 */
+	flush_work(&dpu_crtc->vblank_work);
 
 	drm_for_each_encoder_mask(encoder, crtc->dev,
 				  old_crtc_state->encoder_mask) {
@@ -1587,15 +1593,23 @@ static enum drm_mode_status dpu_crtc_mode_valid(struct drm_crtc *crtc,
 				      4096);
 }
 
-/**
- * dpu_crtc_vblank - enable or disable vblanks for this crtc
- * @crtc: Pointer to drm crtc object
- * @en: true to enable vblanks, false to disable
+/*
+ * DRM calls enable/disable under vbl_lock. IRQ control can sleep, and a
+ * disable cannot report allocation failure. Keep one work item per CRTC.
+ * Changes before the snapshot coalesce; later changes requeue the worker.
+ * Only this worker owns the DRM reference, separate from the encoder's.
  */
-int dpu_crtc_vblank(struct drm_crtc *crtc, bool en)
+static void dpu_crtc_vblank_work(struct work_struct *work)
 {
-	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct dpu_crtc *dpu_crtc = container_of(work, struct dpu_crtc, vblank_work);
+	struct drm_crtc *crtc = &dpu_crtc->base;
 	struct drm_encoder *enc;
+	bool en;
+
+	scoped_guard(spinlock_irq, &crtc->dev->vbl_lock)
+		en = dpu_crtc->vblank_requested;
+	if (en == dpu_crtc->vblank_applied)
+		return;
 
 	trace_dpu_crtc_vblank(DRMID(&dpu_crtc->base), en, dpu_crtc);
 
@@ -1620,8 +1634,30 @@ int dpu_crtc_vblank(struct drm_crtc *crtc, bool en)
 
 		dpu_encoder_toggle_vblank_for_crtc(enc, crtc, en);
 	}
+	dpu_crtc->vblank_applied = en;
+}
 
+static int dpu_crtc_queue_vblank(struct drm_crtc *crtc, bool enable)
+{
+	struct msm_drm_private *priv = crtc->dev->dev_private;
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+
+	lockdep_assert_held(&crtc->dev->vbl_lock);
+	if (!priv->kms)
+		return -ENXIO;
+	dpu_crtc->vblank_requested = enable;
+	queue_work(priv->kms->wq, &dpu_crtc->vblank_work);
 	return 0;
+}
+
+static int dpu_crtc_enable_vblank(struct drm_crtc *crtc)
+{
+	return dpu_crtc_queue_vblank(crtc, true);
+}
+
+static void dpu_crtc_disable_vblank(struct drm_crtc *crtc)
+{
+	dpu_crtc_queue_vblank(crtc, false);
 }
 
 #ifdef CONFIG_DEBUG_FS
@@ -1796,8 +1832,8 @@ static const struct drm_crtc_funcs dpu_crtc_funcs = {
 	.late_register = dpu_crtc_late_register,
 	.verify_crc_source = dpu_crtc_verify_crc_source,
 	.set_crc_source = dpu_crtc_set_crc_source,
-	.enable_vblank  = msm_crtc_enable_vblank,
-	.disable_vblank = msm_crtc_disable_vblank,
+	.enable_vblank  = dpu_crtc_enable_vblank,
+	.disable_vblank = dpu_crtc_disable_vblank,
 	.get_vblank_timestamp = drm_crtc_vblank_helper_get_vblank_timestamp,
 	.get_vblank_counter = dpu_crtc_get_vblank_counter,
 };
@@ -1842,6 +1878,7 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 	crtc->dev = dev;
 
 	spin_lock_init(&dpu_crtc->spin_lock);
+	INIT_WORK(&dpu_crtc->vblank_work, dpu_crtc_vblank_work);
 	atomic_set(&dpu_crtc->frame_pending, 0);
 
 	init_completion(&dpu_crtc->frame_done_comp);

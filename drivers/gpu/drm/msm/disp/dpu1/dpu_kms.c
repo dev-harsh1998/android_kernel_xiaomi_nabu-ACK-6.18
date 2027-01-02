@@ -429,16 +429,6 @@ static int dpu_kms_parse_data_bus_icc_path(struct dpu_kms *dpu_kms)
 	return 0;
 }
 
-static int dpu_kms_enable_vblank(struct msm_kms *kms, struct drm_crtc *crtc)
-{
-	return dpu_crtc_vblank(crtc, true);
-}
-
-static void dpu_kms_disable_vblank(struct msm_kms *kms, struct drm_crtc *crtc)
-{
-	dpu_crtc_vblank(crtc, false);
-}
-
 static void dpu_kms_enable_commit(struct msm_kms *kms)
 {
 	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
@@ -1088,8 +1078,6 @@ static const struct msm_kms_funcs kms_funcs = {
 	.flush_commit    = dpu_kms_flush_commit,
 	.wait_flush      = dpu_kms_wait_flush,
 	.complete_commit = dpu_kms_complete_commit,
-	.enable_vblank   = dpu_kms_enable_vblank,
-	.disable_vblank  = dpu_kms_disable_vblank,
 	.destroy         = dpu_kms_destroy,
 	.snapshot        = dpu_kms_mdp_snapshot,
 #ifdef CONFIG_DEBUG_FS

@@ -125,7 +125,8 @@ enum dpu_enc_rc_states {
  *	Virtual encoder registers itself with the DRM Framework as the encoder.
  * @base:		drm_encoder base class for registration with DRM
  * @enc_spinlock:	Virtual-Encoder-Wide Spin Lock for IRQ purposes
- * @enabled:		True if the encoder is active, protected by enc_lock
+ * @enabled:		True if the encoder is active. Writers hold enc_lock
+ *			and enc_spinlock; readers hold either lock.
  * @commit_done_timedout: True if there has been a timeout on commit after
  *			enabling the encoder.
  * @num_phys_encs:	Actual number of physical encoders contained.
@@ -961,12 +962,8 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
 		break;
 
 	case DPU_ENC_RC_EVENT_FRAME_DONE:
-		/*
-		 * mutex lock is not used as this event happens at interrupt
-		 * context. And locking is not required as, the other events
-		 * like KICKOFF and STOP does a wait-for-idle before executing
-		 * the resource_control
-		 */
+		/* Called under enc_spinlock from the completion IRQ. */
+		lockdep_assert_held(&dpu_enc->enc_spinlock);
 		if (dpu_enc->rc_state != DPU_ENC_RC_STATE_ON) {
 			DRM_DEBUG_KMS("id:%d, sw_event:%d,rc:%d-unexpected\n",
 				      DRMID(drm_enc), sw_event,
@@ -1369,7 +1366,8 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 
 	_dpu_encoder_virt_enable_helper(drm_enc);
 
-	dpu_enc->enabled = true;
+	scoped_guard(spinlock_irqsave, &dpu_enc->enc_spinlock)
+		dpu_enc->enabled = true;
 
 out:
 	mutex_unlock(&dpu_enc->enc_lock);
@@ -1412,7 +1410,12 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 		return;
 
 	mutex_lock(&dpu_enc->enc_lock);
-	dpu_enc->enabled = false;
+	/*
+	 * The video IRQ wakes the TX waiter before delivering FRAME_DONE.
+	 * Close idle scheduling before PRE_STOP cancels delayed_off_work.
+	 */
+	scoped_guard(spinlock_irqsave, &dpu_enc->enc_spinlock)
+		dpu_enc->enabled = false;
 
 	trace_dpu_enc_disable(DRMID(drm_enc));
 
@@ -1632,13 +1635,10 @@ void dpu_encoder_frame_done_callback(
 
 		atomic_set(&dpu_enc->frame_done_timeout_ms, 0);
 		timer_delete(&dpu_enc->frame_done_timer);
-	} else {
-		goto notify;
+		if (dpu_enc->enabled)
+			dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_FRAME_DONE);
 	}
 
-	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_FRAME_DONE);
-
-notify:
 	crtc = READ_ONCE(dpu_enc->crtc);
 	if (crtc)
 		dpu_crtc_frame_event_cb(crtc, event);
