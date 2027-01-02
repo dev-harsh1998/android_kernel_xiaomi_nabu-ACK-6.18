@@ -4,6 +4,7 @@
 #include <linux/clk.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/wcd934x/registers.h>
@@ -12,6 +13,8 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slimbus.h>
@@ -279,6 +282,47 @@ static void wcd934x_slim_remove(struct slim_device *sdev)
 	mfd_remove_devices(&sdev->dev);
 }
 
+static int wcd934x_suspend(struct device *dev)
+{
+	struct wcd934x_ddata *ddata = dev_get_drvdata(dev);
+	struct irq_data *irq_data;
+
+	/* The IRQ chip is registered on SLIM_DEVICE_STATUS_UP, after probe. */
+	if (!ddata->irq_data || ddata->irq <= 0 || ddata->irq_suspended)
+		return 0;
+
+	if (device_may_wakeup(dev) || device_wakeup_path(dev))
+		return 0;
+
+	irq_data = irq_get_irq_data(ddata->irq);
+	if (!irq_data || irqd_is_wakeup_set(irq_data))
+		return 0;
+
+	/*
+	 * The level IRQ needs SLIMbus to read and acknowledge its status.
+	 * Drain the threaded handler while the parent can still transfer.
+	 */
+	disable_irq(ddata->irq);
+	ddata->irq_suspended = true;
+
+	return 0;
+}
+
+static int wcd934x_resume(struct device *dev)
+{
+	struct wcd934x_ddata *ddata = dev_get_drvdata(dev);
+
+	/* The controller resumes before its children, including on abort. */
+	if (ddata->irq_suspended) {
+		ddata->irq_suspended = false;
+		enable_irq(ddata->irq);
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(wcd934x_pm_ops, wcd934x_suspend, wcd934x_resume);
+
 static const struct slim_device_id wcd934x_slim_id[] = {
 	{ SLIM_MANF_ID_QCOM, SLIM_PROD_CODE_WCD9340,
 	  SLIM_DEV_IDX_WCD9340, SLIM_DEV_INSTANCE_ID_WCD9340 },
@@ -289,6 +333,7 @@ MODULE_DEVICE_TABLE(slim, wcd934x_slim_id);
 static struct slim_driver wcd934x_slim_driver = {
 	.driver = {
 		.name = "wcd934x-slim",
+		.pm = pm_sleep_ptr(&wcd934x_pm_ops),
 	},
 	.probe = wcd934x_slim_probe,
 	.remove = wcd934x_slim_remove,
