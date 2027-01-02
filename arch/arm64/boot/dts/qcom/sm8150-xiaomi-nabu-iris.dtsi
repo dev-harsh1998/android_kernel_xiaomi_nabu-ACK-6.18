@@ -15,8 +15,8 @@
 		power-domains = <&videocc VENUS_GDSC>,
 				<&videocc VCODEC0_GDSC>,
 				<&videocc VCODEC1_GDSC>,
-				<&rpmhpd SM8150_CX>;
-		power-domain-names = "venus", "vcodec0", "vcodec1", "cx";
+				<&rpmhpd SM8150_MMCX>;
+		power-domain-names = "venus", "vcodec0", "vcodec1", "mmcx";
 		operating-points-v2 = <&venus_opp_table>;
 
 		clocks = <&videocc VIDEO_CC_MVSC_CORE_CLK>,
