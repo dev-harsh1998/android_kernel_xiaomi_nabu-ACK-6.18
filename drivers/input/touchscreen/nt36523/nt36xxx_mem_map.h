@@ -70,7 +70,6 @@ struct nvt_ts_mem_map {
 	uint32_t DMA_CRC_EN_ADDR;
 	uint32_t BLD_ILM_DLM_CRC_ADDR;
 	uint32_t DMA_CRC_FLAG_ADDR;
-	uint32_t FW_HISTORY_ADDR;
 };
 
 struct nvt_ts_hw_info {
@@ -127,7 +126,6 @@ static const struct nvt_ts_mem_map NT36523_memory_map = {
 	.DMA_CRC_EN_ADDR          = 0x3F136,
 	.BLD_ILM_DLM_CRC_ADDR     = 0x3F133,
 	.DMA_CRC_FLAG_ADDR        = 0x3F134,
-	.FW_HISTORY_ADDR          = 0x38D54,
 };
 
 static const struct nvt_ts_mem_map NT36526_memory_map = {

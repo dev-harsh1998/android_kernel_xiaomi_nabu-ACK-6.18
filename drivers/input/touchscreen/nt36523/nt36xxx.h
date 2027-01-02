@@ -33,8 +33,6 @@
 //---SPI driver info.---
 #define NVT_SPI_NAME "NVT-ts-spi"
 
-#define NVT_LOG(fmt, args...) \
-	pr_info("[%s] %s %d: " fmt, NVT_SPI_NAME, __func__, __LINE__, ##args)
 #define NVT_ERR(fmt, args...) \
 	pr_err("[%s] %s %d: " fmt, NVT_SPI_NAME, __func__, __LINE__, ##args)
 #define NVT_ERR_RL(fmt, args...) \
@@ -86,10 +84,13 @@ struct nvt_gesture {
 
 	/* The primary handler timestamps the edge before waking the IRQ thread. */
 	atomic64_t irq_time;
-	bool irq_seen;
 	bool armed;
 
+	/* Earliest observation of a matching wake IRQ by the PM callbacks. */
+	atomic64_t hint_time;
+
 	/* Protected by the controller mutex. */
+	bool irq_seen;
 	struct work_struct policy_work;
 	struct delayed_work report_work;
 	u64 interval;
@@ -141,15 +142,20 @@ struct nvt_ts_data {
 	bool init_failed;
 	bool lost_fingers;
 	bool lost_pen;
-	bool trace_recovery;
+	bool recovering;
+	bool pen_retry_pending;
 	u8 init_retries;
 	u8 pen_retries;
 	u8 read_errors;
 	u8 watchdog_count;
-	u8 watchdog_reason;
+	u8 bad_reports;
+	u8 unusable_reports;
 	u8 recovery_backoff;
 	unsigned long watchdog_deadline;
+	unsigned long report_deadline;
 	unsigned long next_recovery;
+	unsigned long resume_at;
+	unsigned long pen_retry_at;
 	unsigned long finger_release_at;
 	unsigned long pen_release_at;
 	ktime_t pen_command;
@@ -202,7 +208,7 @@ int nvt_read(struct nvt_ts_data *ts, u8 offset, u8 *data, size_t len);
 int nvt_write(struct nvt_ts_data *ts, u8 offset, const u8 *data, size_t len);
 int nvt_set_page(struct nvt_ts_data *ts, u32 addr);
 int nvt_load_image(struct nvt_ts_data *ts);
-int nvt_update_firmware(struct nvt_ts_data *ts, bool last_attempt);
+int nvt_update_firmware(struct nvt_ts_data *ts);
 void nvt_irq_enable(struct nvt_ts_data *ts, bool enable);
 int nvt_transfer(struct nvt_ts_data *ts, size_t len, bool read, bool off_cmd);
 u8 nvt_point_checksum(const u8 *data);

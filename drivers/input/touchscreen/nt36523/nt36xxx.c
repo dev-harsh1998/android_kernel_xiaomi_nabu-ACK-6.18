@@ -25,6 +25,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 
 #include <drm/drm_notifier.h>
@@ -32,8 +33,9 @@
 #include "nt36xxx.h"
 
 #define PEN_DATA_LEN	14
-#define FW_HISTORY_SIZE	128
 #define NVT_WDT_REPORTS	11
+#define NVT_BAD_REPORTS	11
+#define NVT_MIXED_REPORTS	(NVT_WDT_REPORTS + NVT_BAD_REPORTS)
 #define NVT_READ_ERRORS	3
 #define NVT_RELEASE_MS	100
 
@@ -181,11 +183,14 @@ static void nvt_invalidate(struct nvt_ts_data *ts, bool drain_edges)
 	cancel_delayed_work(&ts->pen_work);
 	cancel_delayed_work(&ts->release_work);
 	ts->watchdog_count = 0;
+	ts->bad_reports = 0;
+	ts->unusable_reports = 0;
 	ts->read_errors = 0;
 	ts->first_report = false;
 	ts->lost_fingers = false;
 	ts->lost_pen = false;
 	ts->pen_applied = false;
+	ts->pen_retry_pending = false;
 	ts->pen_retries = 0;
 	ts->init_retries = 0;
 	ts->init_failed = false;
@@ -279,6 +284,7 @@ static bool nvt_is_startup_page(const u8 *data)
 	return nvt_point_checksum(data) != data[POINT_DATA_LEN];
 }
 
+/* Return one report, zero for an incomplete startup page, or an SPI error. */
 static int nvt_read_report(struct nvt_ts_data *ts, u8 *data)
 {
 	u8 retry[POINT_DATA_LEN + PEN_DATA_LEN + 1] = {};
@@ -296,11 +302,11 @@ static int nvt_read_report(struct nvt_ts_data *ts, u8 *data)
 			return ret;
 		ts->first_report = false;
 		if (!memcmp(data + 1, retry + 1, len))
-			return -ENODATA;
+			return 0;
 		memcpy(data + 1, retry + 1, len);
 	}
 	ts->first_report = false;
-	return 0;
+	return 1;
 }
 
 static void nvt_report_fingers(struct nvt_ts_data *ts, const u8 *data)
@@ -371,13 +377,28 @@ static void nvt_report_pen(struct nvt_ts_data *ts, const u8 *data)
 	input_sync(pen);
 }
 
-static void nvt_recover(struct nvt_ts_data *ts, u8 reason)
+/*
+ * A work item may already be waiting for ts->lock when another caller
+ * postpones it. Recheck the current deadline before touching the bus.
+ */
+static bool nvt_retry_due(struct nvt_ts_data *ts, struct delayed_work *work,
+			  unsigned long deadline)
+{
+	unsigned long now = jiffies;
+
+	lockdep_assert_held(&ts->lock);
+	if (time_after_eq(now, deadline))
+		return true;
+	mod_delayed_work(ts->event_wq, work, deadline - now);
+	return false;
+}
+
+static void nvt_recover(struct nvt_ts_data *ts, const char *reason)
 {
 	unsigned long now = jiffies, delay = 0;
 
 	nvt_invalidate(ts, false);
-	ts->watchdog_reason = reason;
-	ts->trace_recovery = true;
+	ts->recovering = true;
 	/*
 	 * Only fresh controller faults can trigger another recovery. Space
 	 * out immediate recurrences, up to eight seconds between uploads.
@@ -389,28 +410,19 @@ static void nvt_recover(struct nvt_ts_data *ts, u8 reason)
 	} else {
 		ts->recovery_backoff = 0;
 	}
-	NVT_ERR_RL("Recovery: %s %02x, pen requested=%d, delay=%u ms\n",
-		   reason ? "watchdog" : "SPI read failures", reason,
-		   ts->pen_input_dev_enable, jiffies_to_msecs(delay));
-	queue_delayed_work(ts->event_wq, &ts->resume_work, delay);
+	ts->resume_at = now + delay;
+	NVT_ERR_RL("Recovering from %s\n", reason);
+	mod_delayed_work(ts->event_wq, &ts->resume_work, delay);
 }
 
-static bool nvt_watchdog_report(struct nvt_ts_data *ts, const u8 *data)
+static bool nvt_watchdog_report(const u8 *data)
 {
 	int i;
 
-	for (i = 1; i <= 6; i++) {
-		if (data[i] != 0xfd && data[i] != 0xfe) {
-			ts->watchdog_count = 0;
+	for (i = 1; i <= 6; i++)
+		if (data[i] != 0xfd && data[i] != 0xfe)
 			return false;
-		}
-	}
-	/* These are status packets, even if the stale checksum happens to match. */
-	ts->watchdog_deadline = jiffies + HZ;
-	if (++ts->watchdog_count >= NVT_WDT_REPORTS)
-		nvt_recover(ts, data[1]);
-	else
-		nvt_report_lost(ts);
+
 	return true;
 }
 
@@ -427,7 +439,6 @@ static irqreturn_t nvt_irq(int irq, void *data)
 		/* Pair with the release after draining pre-blank edges. */
 		if (!smp_load_acquire(&ts->gesture.armed))
 			return IRQ_HANDLED;
-		WRITE_ONCE(ts->gesture.irq_seen, true);
 		atomic64_set(&ts->gesture.irq_time, ktime_get_boottime());
 	}
 	return IRQ_WAKE_THREAD;
@@ -437,7 +448,7 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 {
 	struct nvt_ts_data *ts = data;
 	u8 report[POINT_DATA_LEN + PEN_DATA_LEN + 1] = {};
-	u8 checksum;
+	unsigned long now;
 	int ret;
 
 	mutex_lock(&ts->lock);
@@ -450,71 +461,74 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 	if (ts->watchdog_count && time_after(jiffies, ts->watchdog_deadline))
 		ts->watchdog_count = 0;
 	ret = nvt_read_report(ts, report);
-	if (nvt_should_abort_spi(ts) || ret == -ENODATA)
+	if (nvt_should_abort_spi(ts))
 		goto out;
-	if (ret) {
+	now = jiffies;
+	if (ts->unusable_reports && time_after(now, ts->report_deadline)) {
+		ts->unusable_reports = 0;
+		ts->bad_reports = 0;
+	}
+	if (ret < 0) {
+		ts->bad_reports = 0;
 		/* A missed read does not contradict a run of FD/FE packets. */
-		ts->watchdog_deadline = jiffies + HZ;
+		ts->watchdog_deadline = now + HZ;
 		if (++ts->read_errors >= NVT_READ_ERRORS) {
-			nvt_recover(ts, 0);
-		} else if (ret == -ETIMEDOUT) {
-			/* Already beyond the normal grace period. */
-			nvt_release_fingers(ts);
-			nvt_release_pen(ts);
-		} else {
-			nvt_report_lost(ts);
+			nvt_recover(ts, "SPI read failures");
+			goto out;
 		}
-		goto out;
+		goto lost;
 	}
 	ts->read_errors = 0;
-	if (nvt_watchdog_report(ts, report))
+	if (!ret)
 		goto out;
-	/* A firmware recovery marker cannot replace a lost release either. */
-	if (!memchr_inv(report + 1, 0x77, 6)) {
-		nvt_report_lost(ts);
-		goto out;
+	if (nvt_watchdog_report(report)) {
+		ts->bad_reports = 0;
+		ts->watchdog_deadline = now + HZ;
+		if (++ts->watchdog_count >= NVT_WDT_REPORTS) {
+			nvt_recover(ts, "firmware watchdog");
+			goto out;
+		}
+		goto lost;
 	}
-	checksum = nvt_point_checksum(report);
-	if (checksum != report[POINT_DATA_LEN]) {
-		NVT_ERR_RL("SPI packet checksum mismatch (buf[%d]=0x%02X, calc=0x%02X)\n",
-			   POINT_DATA_LEN, report[POINT_DATA_LEN], checksum);
-		nvt_report_lost(ts);
-		goto out;
+	ts->watchdog_count = 0;
+	/*
+	 * A silent bus also passes the point checksum. Check the entire
+	 * response: a pen-only sample can have an empty finger region.
+	 */
+	if (!memchr_inv(report + 1, 0x77, 6) ||
+	    nvt_point_checksum(report) != report[POINT_DATA_LEN] ||
+	    !memchr_inv(report + 1, 0, sizeof(report) - 1)) {
+		if (++ts->bad_reports >= NVT_BAD_REPORTS) {
+			nvt_recover(ts, "invalid reports");
+			goto out;
+		}
+		goto lost;
 	}
+	ts->bad_reports = 0;
+	ts->unusable_reports = 0;
 	ts->lost_fingers = false;
 	/* A pen identification packet carries no button or tool state. */
 	if (report[66] != 0xf0)
 		ts->lost_pen = false;
-	if (ts->trace_recovery) {
-		NVT_LOG("First valid touch report after recovery, pen format=%02x\n",
-			report[66]);
-		ts->trace_recovery = false;
-	}
 	nvt_report_fingers(ts, report);
 	nvt_report_pen(ts, report);
+	goto out;
+
+lost:
+	/* Alternating failures can otherwise evade every individual limit. */
+	ts->report_deadline = now + HZ;
+	if (++ts->unusable_reports >= NVT_MIXED_REPORTS) {
+		nvt_recover(ts, "mixed report failures");
+	} else if (ret == -ETIMEDOUT) {
+		/* Already beyond the normal grace period. */
+		nvt_release_fingers(ts);
+		nvt_release_pen(ts);
+	} else {
+		nvt_report_lost(ts);
+	}
 out:
 	mutex_unlock(&ts->lock);
 	return IRQ_HANDLED;
-}
-
-static void nvt_dump_fw_history(struct nvt_ts_data *ts)
-{
-	u32 addr = ts->mmap->FW_HISTORY_ADDR;
-	u8 history[FW_HISTORY_SIZE];
-	int i, ret;
-
-	if (!addr)
-		return;
-	ret = nvt_set_page(ts, addr);
-	if (!ret)
-		ret = nvt_read(ts, addr & 0x7f, history, sizeof(history));
-	if (!ret) {
-		for (i = 0; i < sizeof(history); i += 16)
-			NVT_LOG("FW history +%02x: %16ph\n", i, history + i);
-	} else if (ret != -ECANCELED) {
-		NVT_ERR("History read failed: %d\n", ret);
-	}
-	/* The subsequent boot sequence reselects the page before reporting. */
 }
 
 /* pen_applied tracks a completed SPI command in this firmware lifetime. */
@@ -526,6 +540,7 @@ static int nvt_apply_pen(struct nvt_ts_data *ts, bool retry)
 
 	if (!ts->pen_support || ts->pen_applied)
 		return 0;
+	ts->pen_retry_pending = false;
 	if (!retry)
 		msleep(35);
 	ret = nvt_set_page(ts, ts->mmap->EVENT_BUF_ADDR);
@@ -541,9 +556,11 @@ static int nvt_apply_pen(struct nvt_ts_data *ts, bool retry)
 	} else if (!nvt_should_abort_spi(ts)) {
 		NVT_ERR_RL("Pen command failed: %d\n", ret);
 		if (ret != -ESHUTDOWN && ts->pen_retries < ARRAY_SIZE(retry_ms)) {
-			unsigned int delay = retry_ms[ts->pen_retries++];
+			unsigned long delay = msecs_to_jiffies(retry_ms[ts->pen_retries++]);
 
-			mod_delayed_work(ts->event_wq, &ts->pen_work, msecs_to_jiffies(delay));
+			ts->pen_retry_at = jiffies + delay;
+			ts->pen_retry_pending = true;
+			mod_delayed_work(ts->event_wq, &ts->pen_work, delay);
 		}
 	}
 	return ret;
@@ -555,7 +572,8 @@ static void nvt_pen_work(struct work_struct *work)
 					      struct nvt_ts_data, pen_work);
 
 	mutex_lock(&ts->lock);
-	if (ts->awake && !nvt_should_abort_spi(ts))
+	if (ts->awake && !nvt_should_abort_spi(ts) && ts->pen_retry_pending &&
+	    nvt_retry_due(ts, &ts->pen_work, ts->pen_retry_at))
 		nvt_apply_pen(ts, true);
 	mutex_unlock(&ts->lock);
 }
@@ -627,12 +645,16 @@ static void nvt_resume_work(struct work_struct *work)
 	static const unsigned int retry_ms[] = { 20, 500, 2000 };
 	struct nvt_ts_data *ts = container_of(to_delayed_work(work),
 					      struct nvt_ts_data, resume_work);
-	ktime_t start = ktime_get();
 	int ret;
 
 	mutex_lock(&ts->lock);
 	if (ts->awake || ts->init_failed || nvt_should_abort_spi(ts))
 		goto out;
+	if ((ts->recovering || ts->init_retries) &&
+	    !nvt_retry_due(ts, &ts->resume_work, ts->resume_at)) {
+		mutex_unlock(&ts->lock);
+		return;
+	}
 	if (!ts->image) {
 		ret = nvt_load_image(ts);
 		if (ret)
@@ -641,13 +663,12 @@ static void nvt_resume_work(struct work_struct *work)
 		ts->init_retries = 0;
 	}
 	if (!ts->init_retries) {
-		if (ts->watchdog_reason == 0xfd)
-			nvt_dump_fw_history(ts);
 		ts->next_recovery = jiffies;
-		if (ts->trace_recovery)
+		if (ts->recovering)
 			ts->next_recovery += HZ << ts->recovery_backoff;
+		ts->recovering = false;
 	}
-	ret = nvt_update_firmware(ts, ts->init_retries == ARRAY_SIZE(retry_ms));
+	ret = nvt_update_firmware(ts);
 	if (ret)
 		goto failed;
 
@@ -661,8 +682,6 @@ static void nvt_resume_work(struct work_struct *work)
 		goto out;
 	ts->first_report = true;
 	nvt_irq_enable(ts, true);
-	NVT_LOG("Controller ready in %lld us, pen requested=%d applied=%d\n",
-		ktime_us_delta(ktime_get(), start), ts->pen_input_dev_enable, ts->pen_applied);
 	goto out;
 
 failed:
@@ -672,9 +691,10 @@ failed:
 		ts->init_retries + 1, ret);
 	if (ret != -EINVAL && ret != -ENOEXEC && ret != -ESHUTDOWN &&
 	    ts->init_retries < ARRAY_SIZE(retry_ms)) {
-		unsigned int delay = retry_ms[ts->init_retries++];
+		unsigned long delay = msecs_to_jiffies(retry_ms[ts->init_retries++]);
 
-		queue_delayed_work(ts->event_wq, &ts->resume_work, msecs_to_jiffies(delay));
+		ts->resume_at = jiffies + delay;
+		mod_delayed_work(ts->event_wq, &ts->resume_work, delay);
 	} else {
 		ts->init_failed = true;
 	}
@@ -702,8 +722,7 @@ static bool nvt_quiesce(struct nvt_ts_data *ts, bool powerdown, u64 generation)
 	sleep = powerdown && ts->awake;
 	gesture = generation && nvt_gesture_begin(ts, generation);
 	nvt_invalidate(ts, gesture);
-	ts->watchdog_reason = 0;
-	ts->trace_recovery = false;
+	ts->recovering = false;
 	ts->recovery_backoff = 0;
 	mutex_unlock(&ts->lock);
 	synchronize_irq(ts->client->irq);
@@ -783,7 +802,7 @@ static int nvt_pm_suspend(struct device *dev)
 {
 	struct nvt_ts_data *ts = dev_get_drvdata(dev);
 
-	WRITE_ONCE(ts->gesture.irq_seen, false);
+	atomic64_set(&ts->gesture.hint_time, 0);
 	scoped_guard(mutex, &ts->gesture.policy_lock) {
 		WRITE_ONCE(ts->dev_pm_suspend, true);
 		nvt_finish_startup(ts);
@@ -795,6 +814,21 @@ static int nvt_pm_suspend(struct device *dev)
 		ts->pm_irq_disabled = true;
 	}
 	nvt_quiesce(ts, false, 0);
+	return 0;
+}
+
+static int nvt_pm_resume_hint(struct device *dev)
+{
+#ifdef CONFIG_PM_SLEEP
+	struct nvt_ts_data *ts = dev_get_drvdata(dev);
+
+	/*
+	 * Timestamp before IRQ replay or a slow SPI parent resume. Recheck
+	 * in early resume in case the wake arrived after our noirq callback.
+	 */
+	if (!atomic64_read(&ts->gesture.hint_time) && pm_wakeup_irq() == ts->client->irq)
+		atomic64_set(&ts->gesture.hint_time, ktime_get_boottime());
+#endif
 	return 0;
 }
 
@@ -830,6 +864,8 @@ static void nvt_pm_complete(struct device *dev)
 
 static const struct dev_pm_ops nvt_dev_pm_ops = {
 	.suspend = nvt_pm_suspend,
+	.resume_noirq = nvt_pm_resume_hint,
+	.resume_early = nvt_pm_resume_hint,
 	.resume = nvt_pm_resume,
 	.complete = nvt_pm_complete,
 };

@@ -271,16 +271,13 @@ static int nvt_wait_reset(struct nvt_ts_data *ts, u8 state)
 		ret = nvt_read(ts, EVENT_MAP_RESET_COMPLETE, status, sizeof(status));
 		if (ret)
 			return ret;
-		if (status[0] >= state && status[0] <= RESET_STATE_MAX) {
-			if (state == RESET_STATE_REK && ts->trace_recovery)
-				NVT_LOG("Reset status after recovery: %5ph\n", status);
+		if (status[0] >= state && status[0] <= RESET_STATE_MAX)
 			return 0;
-		}
 		if (!retries--)
 			break;
 		usleep_range(10000, 10500);
 	}
-	NVT_ERR("Timeout waiting for %02x: %5ph\n", state, status);
+	NVT_ERR("Timeout waiting for reset state %02x\n", state);
 	return -ETIMEDOUT;
 }
 
@@ -304,8 +301,6 @@ static int nvt_get_fw_info(struct nvt_ts_data *ts)
 
 	/* Only this controller image has a verified gesture scan layout. */
 	ts->gesture_fw = info[0] == 0x35 && info[13] == 0x01 && info[2] == 32 && info[3] == 50;
-	NVT_LOG("Firmware %02x type %02x, grid %u x %u\n",
-		info[0], info[13], info[2], info[3]);
 	return 0;
 }
 
@@ -366,30 +361,11 @@ static int nvt_download(struct nvt_ts_data *ts, const struct nvt_image *image,
 	return nvt_wait_reset(ts, RESET_STATE_REK);
 }
 
-static void nvt_dump_crc(struct nvt_ts_data *ts)
+int nvt_update_firmware(struct nvt_ts_data *ts)
 {
-	const struct nvt_ts_mem_map *map = ts->mmap;
-	u8 golden[8], result[8], flags;
-
-	if (!nvt_set_page(ts, map->BLD_ILM_DLM_CRC_ADDR) &&
-	    !nvt_read(ts, map->BLD_ILM_DLM_CRC_ADDR & 0x7f, &flags, 1) &&
-	    !nvt_read(ts, map->G_ILM_CHECKSUM_ADDR & 0x7f, golden, sizeof(golden)) &&
-	    !nvt_read(ts, map->R_ILM_CHECKSUM_ADDR & 0x7f, result, sizeof(result)))
-		NVT_ERR("CRC flags %02x, golden %8ph, result %8ph\n", flags, golden, result);
-	/* Reporting stays masked even if this best-effort restore succeeds. */
-	nvt_set_page(ts, map->EVENT_BUF_ADDR);
-}
-
-int nvt_update_firmware(struct nvt_ts_data *ts, bool last_attempt)
-{
-	int ret;
-
 	lockdep_assert_held(&ts->lock);
 	if (ts->hw_crc != 2)
 		return -EINVAL;
 
-	ret = nvt_download(ts, ts->image, ts->image->fw->data);
-	if (last_attempt && (ret == -ETIMEDOUT || ret == -EBADMSG))
-		nvt_dump_crc(ts);
-	return ret;
+	return nvt_download(ts, ts->image, ts->image->fw->data);
 }

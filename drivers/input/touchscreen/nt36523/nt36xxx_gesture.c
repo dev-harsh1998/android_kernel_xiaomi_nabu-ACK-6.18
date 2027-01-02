@@ -15,6 +15,7 @@
 #include "nt36xxx.h"
 
 #define NVT_GESTURE_DOUBLE_TAP	15
+#define NVT_GESTURE_PEN		25
 #define NVT_GESTURE_WRAPPER	30
 #define NVT_WAKE_HOLD_MS	2000
 #define NVT_LID_SETTLE_MS	20
@@ -227,11 +228,22 @@ u64 nvt_gesture_prepare(struct nvt_ts_data *ts)
 bool nvt_gesture_begin(struct nvt_ts_data *ts, u64 generation)
 {
 	struct nvt_gesture *g = &ts->gesture;
+	unsigned long now = jiffies;
 
 	lockdep_assert_held(&ts->lock);
 	if (!g->registered || !ts->gesture_fw || !ts->awake || !ts->irq_enabled ||
-	    ts->watchdog_count || ts->read_errors || ts->lost_fingers || ts->lost_pen ||
-	    ts->init_failed || g->irq_wake || !nvt_bus_ready(ts))
+	    ts->watchdog_count || ts->read_errors || ts->init_failed || g->irq_wake ||
+	    !nvt_bus_ready(ts))
+		return false;
+	/* Quiesce releases both devices even if the release worker is frozen. */
+	if ((ts->lost_fingers && time_before(now, ts->finger_release_at)) ||
+	    (ts->lost_pen && time_before(now, ts->pen_release_at)))
+		return false;
+	/*
+	 * A lost-contact release doesn't prove that corrupt reports stopped.
+	 * Allow one isolated sample, a valid replacement, or a quiet second.
+	 */
+	if (ts->unusable_reports > 1 && time_before_eq(now, ts->report_deadline))
 		return false;
 	guard(mutex)(&g->policy_lock);
 	if (READ_ONCE(ts->dev_pm_suspend) || ts->pm_irq_disabled ||
@@ -380,7 +392,9 @@ void nvt_gesture_irq(struct nvt_ts_data *ts, ktime_t edge)
 {
 	struct nvt_gesture *g = &ts->gesture;
 	bool suspended = READ_ONCE(ts->dev_pm_suspend);
+	ktime_t report_time = edge;
 
+	lockdep_assert_held(&ts->lock);
 	if (ktime_ms_delta(edge, g->window) >= NVT_STORM_MS) {
 		g->edges = 0;
 		g->window = edge;
@@ -394,15 +408,27 @@ void nvt_gesture_irq(struct nvt_ts_data *ts, ktime_t edge)
 		nvt_gesture_fault(ts);
 		return;
 	}
-	/* The PM hint already consumed this IRQ, even if the packet was bad. */
+	/* Count a retrigger against the IRQ budget, without rereading it. */
 	if (ktime_before(edge, g->replay_until)) {
 		g->replay_until = 0;
 		return;
 	}
-	if (ktime_ms_delta(ktime_get_boottime(), edge) >= NVT_WAKE_HOLD_MS)
+	/*
+	 * The IRQ thread and resume fallback compete for the same first
+	 * report. A delayed IRQ replay cannot make the PM hint fresh again.
+	 * Subsequent edges can represent a new report on the event page.
+	 */
+	if (suspended && !g->irq_seen) {
+		ktime_t hint = atomic64_read(&g->hint_time);
+
+		g->irq_seen = true;
+		if (hint)
+			report_time = min(edge, hint);
+	}
+	if (ktime_ms_delta(ktime_get_boottime(), report_time) >= NVT_WAKE_HOLD_MS)
 		return;
-	/* Read the most recent report, without renewing the first edge's hold. */
-	g->edge_time = edge;
+	/* The hint limits freshness, not the gap between two primary IRQs. */
+	g->edge_time = report_time;
 	if (g->pending)
 		return;
 	g->pending = g->interval;
@@ -413,23 +439,26 @@ void nvt_gesture_irq(struct nvt_ts_data *ts, ktime_t edge)
 				 msecs_to_jiffies(NVT_LID_SETTLE_MS));
 }
 
-static void nvt_read_gesture(struct nvt_ts_data *ts)
+/* Return the validated gesture ID, or zero if no report was accepted. */
+static u8 nvt_read_gesture(struct nvt_ts_data *ts)
 {
 	struct nvt_gesture *g = &ts->gesture;
 	u8 data[POINT_DATA_LEN + 1] = {};
-	u8 id;
+	u8 id = 0;
 	int ret;
 
 	lockdep_assert_held(&ts->lock);
 	if (!g->pending || g->pending != g->interval || READ_ONCE(ts->dev_pm_suspend))
-		return;
+		return 0;
 	if (!nvt_gesture_valid(ts) || !nvt_lid_open() || !nvt_bus_ready(ts)) {
 		nvt_gesture_fault(ts);
-		return;
+		return 0;
 	}
 	g->pending = 0;
-	if (ktime_ms_delta(ktime_get_boottime(), g->edge_time) >= NVT_WAKE_HOLD_MS ||
-	    ktime_ms_delta(g->edge_time, g->first_edge) >= NVT_STORM_MS)
+	/* A delayed parent resume says nothing about the controller's health. */
+	if (ktime_ms_delta(ktime_get_boottime(), g->edge_time) >= NVT_WAKE_HOLD_MS)
+		goto reject;
+	if (ktime_ms_delta(g->edge_time, g->first_edge) >= NVT_STORM_MS)
 		goto invalid;
 
 	memset(ts->xbuf, 0, sizeof(data) + DUMMY_BYTES);
@@ -457,21 +486,23 @@ static void nvt_read_gesture(struct nvt_ts_data *ts)
 		if (g->generation != g->interval || !nvt_requested(ts) ||
 		    ktime_ms_delta(ktime_get_boottime(), g->edge_time) >= NVT_WAKE_HOLD_MS)
 			goto reject;
-		g->last_key = g->edge_time;
-		g->hold_until = ktime_add_ms(ktime_get_boottime(), NVT_WAKE_HOLD_MS);
+		/* A second edge may have arrived while the first SPI read stalled. */
+		g->last_key = ktime_get_boottime();
+		g->hold_until = ktime_add_ms(g->last_key, NVT_WAKE_HOLD_MS);
 		pm_wakeup_event(&ts->client->dev, NVT_WAKE_HOLD_MS);
 		input_report_key(ts->input_dev, KEY_WAKEUP, 1);
 		input_sync(ts->input_dev);
 		input_report_key(ts->input_dev, KEY_WAKEUP, 0);
 		input_sync(ts->input_dev);
 	}
-	return;
+	return id;
 
 invalid:
 	if (++g->errors >= 3)
 		nvt_gesture_fault(ts);
 reject:
 	nvt_relax_report(ts);
+	return id;
 }
 
 static void nvt_gesture_report(struct work_struct *work)
@@ -523,6 +554,7 @@ bool nvt_gesture_suspend(struct nvt_ts_data *ts)
 				guard(mutex)(&g->policy_lock);
 				if (g->generation == g->interval && nvt_requested(ts)) {
 					g->replay_until = 0;
+					g->irq_seen = false;
 					g->suspending = true;
 					if (g->pending)
 						pm_system_wakeup();
@@ -543,6 +575,7 @@ void nvt_gesture_resume(struct nvt_ts_data *ts)
 {
 	struct nvt_gesture *g = &ts->gesture;
 	bool replay = false;
+	u8 id = 0;
 
 	if (READ_ONCE(g->armed))
 		synchronize_irq(ts->client->irq);
@@ -551,7 +584,7 @@ void nvt_gesture_resume(struct nvt_ts_data *ts)
 		g->suspending = false;
 	nvt_drop_wake(ts);
 #ifdef CONFIG_PM_SLEEP
-	if (g->armed && !g->pending && !READ_ONCE(g->irq_seen) &&
+	if (g->armed && !g->pending && !g->irq_seen &&
 	    pm_wakeup_irq() == ts->client->irq) {
 		replay = true;
 		nvt_gesture_irq(ts, ktime_get_boottime());
@@ -568,12 +601,16 @@ void nvt_gesture_resume(struct nvt_ts_data *ts)
 			 */
 			cancel_delayed_work(&g->report_work);
 			msleep(NVT_LID_SETTLE_MS);
-			nvt_read_gesture(ts);
-			/* At most one hardware retrigger can follow the PM hint. */
-			if (replay && g->armed)
-				g->replay_until = ktime_add_ms(g->edge_time, NVT_REPEAT_MS);
+			id = nvt_read_gesture(ts);
 		}
 	}
+	/*
+	 * Suppress one retrigger even if the hint expired or SPI stalled.
+	 * A validated pen report cannot wake the display. Recheck the next
+	 * edge in that case: a finger tap may have overlapped the pen read.
+	 */
+	if (replay && g->armed && id != NVT_GESTURE_PEN)
+		g->replay_until = ktime_add_ms(ktime_get_boottime(), NVT_REPEAT_MS);
 }
 
 static void nvt_remove_wakeup(struct device *dev)
